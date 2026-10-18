@@ -6,6 +6,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { JSDOM } from 'jsdom';
 import { IDBFactory, IDBKeyRange } from 'fake-indexeddb';
+import { runOfflineOpenContract } from '../release-tests/offline-open-contract.mjs';
 import { runHostContract } from '../release-tests/host-contract.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -65,6 +66,11 @@ if (!mode) {
       },
       loadScript: async ref => w.eval(readFileSync(deps[ref] || join(candidate, ref.slice('/candidate/'.length)), 'utf8')),
     });
+    if (mode === 'plugin-default') {
+      const result = await runOfflineOpenContract({ format: 'cjs', loadModule: ref =>
+        import(pathToFileURL(join(candidate, ref.slice('/candidate/'.length)))) });
+      console.log(`Packed CJS offline open: ${JSON.stringify(result)}`);
+    }
     console.log(`Packed host startup ${mode}: ${JSON.stringify(result)}`);
   } finally { w.close(); }
 }

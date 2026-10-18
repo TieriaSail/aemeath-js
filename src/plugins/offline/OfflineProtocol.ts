@@ -1,3 +1,5 @@
+import { openIndexedDatabase, closeIndexedDatabase } from '../../utils/indexedDbOpen';
+
 /**
  * Cross-tab delivery deliberately uses a different physical database.
  *
@@ -17,65 +19,35 @@ export function coordinatedDatabaseName(legacyDbName: string): string {
  * Active leadership or any live record lease makes the operation fail closed;
  * the caller can retry after the owning tab has stopped.
  */
-export function clearDormantCoordinatedDatabase(
+export async function clearDormantCoordinatedDatabase(
   legacyDbName: string,
   namespace: string,
   now = Date.now(),
 ): Promise<boolean> {
-  return new Promise((resolve, reject) => {
-    let missing = false;
-    let settled = false;
-    let abandoned = false;
-    const finish = (fn: () => void): void => {
-      if (settled) return;
-      settled = true;
-      fn();
-    };
-    let request: IDBOpenDBRequest;
-    try {
-      request = indexedDB.open(coordinatedDatabaseName(legacyDbName), 2);
-    } catch (error) {
-      reject(error);
-      return;
-    }
-    const timer = setTimeout(() => {
-      abandoned = true;
-      finish(() => reject(new Error('coordinated IndexedDB open timed out')));
-    }, 3000);
-    request.onupgradeneeded = (event) => {
-      if (event.oldVersion === 0) {
-        missing = true;
-        request.transaction?.abort();
-      }
-    };
-    request.onerror = () => {
-      clearTimeout(timer);
-      if (missing) finish(() => resolve(false));
-      else finish(() => reject(request.error ?? new Error('coordinated IndexedDB open failed')));
-    };
-    request.onblocked = () => {
-      clearTimeout(timer);
-      abandoned = true;
-      finish(() => reject(new Error('coordinated IndexedDB open blocked')));
-    };
-    request.onsuccess = () => {
-      clearTimeout(timer);
-      const db = request.result;
-      if (abandoned) {
-        db.close();
-        return;
-      }
-      const stores = [
-        'namespace-v2',
-        'records-v2',
-        'coordination-v2',
-        'split-progress-v2',
-      ];
-      if (stores.some((name) => !db.objectStoreNames.contains(name))) {
-        db.close();
-        finish(() => reject(new Error('coordinated IndexedDB protocol is incomplete')));
-        return;
-      }
+  const missing = new Error('coordinated IndexedDB is absent');
+  const stores = ['namespace-v2', 'records-v2', 'coordination-v2', 'split-progress-v2'];
+  let db: IDBDatabase;
+  try {
+    db = await openIndexedDatabase({
+      open: () => indexedDB.open(coordinatedDatabaseName(legacyDbName), 2),
+      upgrade(_db, request, event) {
+        if (event.oldVersion === 0) {
+          request.transaction!.abort();
+          throw missing;
+        }
+      },
+      validate(database) {
+        if (stores.some(name => !database.objectStoreNames.contains(name))) {
+          throw new Error('coordinated IndexedDB protocol is incomplete');
+        }
+      },
+    });
+  } catch (error) {
+    if (error === missing) return false;
+    throw error;
+  }
+  try {
+    return await new Promise<boolean>((resolve, reject) => {
       let abortReason: Error | null = null;
       const tx = db.transaction(stores, 'readwrite');
       const abort = (reason: Error): void => {
@@ -144,18 +116,18 @@ export function clearDormantCoordinatedDatabase(
         };
       };
       tx.oncomplete = () => {
-        db.close();
-        finish(() => resolve(true));
+        resolve(true);
       };
       tx.onabort = () => {
-        db.close();
-        finish(() => reject(
+        reject(
           abortReason ?? tx.error ?? new Error('coordinated IndexedDB purge aborted'),
-        ));
+        );
       };
       tx.onerror = () => {
         // onabort is the single rejection boundary.
       };
-    };
-  });
+    });
+  } finally {
+    closeIndexedDatabase(db);
+  }
 }

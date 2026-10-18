@@ -10,6 +10,7 @@ const deps: Record<string, string> = {
   '/deps/dexie.mjs': join(dirname(require.resolve('dexie')), 'dexie.mjs'),
   '/deps/react.js': join(dirname(require.resolve('react')), 'umd/react.production.min.js'),
   '/deps/react-dom.js': join(dirname(require.resolve('react-dom')), 'umd/react-dom.production.min.js'),
+  '/offline-open-contract.mjs': join(root, 'release-tests/offline-open-contract.mjs'),
   '/host-contract.mjs': join(root, 'release-tests/host-contract.mjs'),
 };
 for (const mode of ['native', 'plugin-default', 'singleton-default', 'singleton-dependency-first', 'iife-default', 'reporter-failure']) {

@@ -1,3 +1,4 @@
+import { openIndexedDatabase, closeIndexedDatabase } from '../../utils/indexedDbOpen';
 import type { LogEntry } from '../../types';
 import { LEASE_MS, TTL_MS, WARMUP_MS } from './types';
 import type { ClaimedEvent, CrashEvent, PageRecord } from './types';
@@ -17,18 +18,22 @@ export class CrashStore {
   constructor(private readonly factory: IDBFactory, private readonly namespace: string, private readonly scope: string) {}
   async open(): Promise<void> {
     if (this.db) return;
-    const db = await new Promise<IDBDatabase>((resolve, reject) => {
-      const req = this.factory.open(crashDatabaseName(this.namespace), 1);
-      req.onupgradeneeded = () => req.result.createObjectStore(STORE, { keyPath: 'key' });
-      req.onblocked = () => reject(new Error('indexeddb-blocked'));
-      req.onerror = () => reject(new Error('indexeddb-open-failed'));
-      let settled = false;
-      req.onsuccess = () => { if (settled) { req.result.close(); return; } settled = true; resolve(req.result); };
-      const fail = req.onblocked;
-      req.onblocked = event => { settled = true; fail?.call(req, event); };
+    const db = await openIndexedDatabase({
+      // WorkerClient owns the existing 10-second request deadline. Do not
+      // shorten crash initialization to the offline queue's 3-second timeout.
+      timeoutMs: null,
+      blockedMessage: 'indexeddb-blocked',
+      requestErrorMessage: 'indexeddb-open-failed',
+      open: () => this.factory.open(crashDatabaseName(this.namespace), 1),
+      upgrade(database) {
+        if (!database.objectStoreNames.contains(STORE)) database.createObjectStore(STORE, { keyPath: 'key' });
+      },
+      validate: database => {
+        if (!database.objectStoreNames.contains(STORE)) throw new Error('indexeddb-store-unavailable');
+        database.onversionchange = () => this.close();
+      },
     });
     this.db = db;
-    db.onversionchange = () => this.close();
     try {
       await this.change(rows => {
         const binding = rows.find(row => row.kind === 'binding') as Binding | undefined;
@@ -39,7 +44,7 @@ export class CrashStore {
       }, true);
     } catch (error) { this.close(); throw error; }
   }
-  close(): void { this.db?.close(); this.db = null; }
+  close(): void { const db = this.db; this.db = null; closeIndexedDatabase(db ?? undefined); }
   private async change<T>(update: (rows: Row[]) => T, probe = false): Promise<T> {
     const db = this.db;
     if (!db) throw new Error('indexeddb-closed');

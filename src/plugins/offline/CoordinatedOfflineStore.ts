@@ -10,6 +10,7 @@
  * - 配额打满时先淘汰最旧的记录，仍失败就丢弃当前这条并对外通知。
  */
 
+import { openIndexedDatabase, closeIndexedDatabase } from '../../utils/indexedDbOpen';
 import type { LogEntry } from '../../types';
 import type { PlatformAdapter } from '../../platform/types';
 import { getSdkSplitId } from '../../utils/splitIdentity';
@@ -341,8 +342,6 @@ function sameLegacySnapshotRecord(
   );
 }
 
-/** IndexedDB open 超时：多 Tab `blocked` 或容器异常时不能无限等 */
-const IDB_OPEN_TIMEOUT_MS = 3000;
 const IDB_DATABASE_VERSION = 2;
 
 function toMeta(record: OfflineRecord): OfflineRecordMeta {
@@ -704,100 +703,24 @@ function hasIndexedDb(): boolean {
 }
 
 function openDatabase(dbName: string): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
-    let settled = false;
-    const finish = (fn: () => void) => {
-      if (settled) return;
-      settled = true;
-      fn();
-    };
-
-    let request: IDBOpenDBRequest;
-    try {
-      request = indexedDB.open(dbName, IDB_DATABASE_VERSION);
-    } catch (err) {
-      reject(err);
-      return;
-    }
-
-    // 放弃等待之后连接可能仍会打开。不主动关掉的话，这个没人持有的连接会一直
-    // 挂着，把别的 Tab 的版本升级 / 删库永久卡住。
-    let abandoned = false;
-    const abandon = (err: Error) =>
-      finish(() => {
-        abandoned = true;
-        reject(err);
-      });
-
-    const timer = setTimeout(
-      () => abandon(new Error('IndexedDB open timed out')),
-      IDB_OPEN_TIMEOUT_MS,
-    );
-
-    let upgradeError: unknown;
-    request.onupgradeneeded = () => {
-      const db = request.result;
-      const tx = request.transaction;
-      if (!tx) {
-        upgradeError = new Error(
-          'IndexedDB upgrade transaction is unavailable',
-        );
-        return;
+  const stores = [
+    [IDB_RECORDS_STORE_NAME, 'logId'],
+    [IDB_COORDINATION_STORE_NAME, 'namespace'],
+    [IDB_SPLIT_PROGRESS_STORE_NAME, 'id'],
+    [IDB_NAMESPACE_STORE_NAME, 'resource'],
+  ] as const;
+  return openIndexedDatabase({
+    open: () => indexedDB.open(dbName, IDB_DATABASE_VERSION),
+    upgrade(db) {
+      for (const [name, keyPath] of stores) {
+        if (!db.objectStoreNames.contains(name)) db.createObjectStore(name, { keyPath });
       }
-      try {
-        if (!db.objectStoreNames.contains(IDB_RECORDS_STORE_NAME)) {
-          db.createObjectStore(IDB_RECORDS_STORE_NAME, { keyPath: 'logId' });
-        }
-        if (!db.objectStoreNames.contains(IDB_COORDINATION_STORE_NAME)) {
-          db.createObjectStore(IDB_COORDINATION_STORE_NAME, {
-            keyPath: 'namespace',
-          });
-        }
-        if (!db.objectStoreNames.contains(IDB_SPLIT_PROGRESS_STORE_NAME)) {
-          db.createObjectStore(IDB_SPLIT_PROGRESS_STORE_NAME, {
-            keyPath: 'id',
-          });
-        }
-        if (!db.objectStoreNames.contains(IDB_NAMESPACE_STORE_NAME)) {
-          db.createObjectStore(IDB_NAMESPACE_STORE_NAME, {
-            keyPath: 'resource',
-          });
-        }
-      } catch (error) {
-        upgradeError = error;
-        try {
-          tx.abort();
-        } catch {
-          /* ignore */
-        }
-        return;
+    },
+    validate(db) {
+      if (stores.some(([name]) => !db.objectStoreNames.contains(name))) {
+        throw new Error(`IndexedDB "${dbName}" does not implement the v2 offline protocol`);
       }
-    };
-    request.onsuccess = () => {
-      clearTimeout(timer);
-      const db = request.result;
-      if (abandoned) {
-        try {
-          db.close();
-        } catch {
-          /* ignore */
-        }
-        return;
-      }
-      finish(() => resolve(db));
-    };
-    request.onerror = () => {
-      clearTimeout(timer);
-      finish(() =>
-        reject(
-          upgradeError ?? request.error ?? new Error('IndexedDB open failed'),
-        ),
-      );
-    };
-    request.onblocked = () => {
-      clearTimeout(timer);
-      abandon(new Error('IndexedDB open blocked by another tab'));
-    };
+    },
   });
 }
 
@@ -809,33 +732,6 @@ export async function createIndexedDbStore(
     throw new Error('offline storage namespace is required');
   }
   const db = await openDatabase(dbName);
-
-  // 同名库已经存在、但里面没有我们的 object store（多半是 dbName 撞上了宿主自己的库）。
-  // 这时每一次读写都会抛 NotFoundError，不如当场认输，让工厂降级到 KV 存储。
-  if (
-    !db.objectStoreNames.contains(IDB_RECORDS_STORE_NAME) ||
-    !db.objectStoreNames.contains(IDB_COORDINATION_STORE_NAME) ||
-    !db.objectStoreNames.contains(IDB_SPLIT_PROGRESS_STORE_NAME) ||
-    !db.objectStoreNames.contains(IDB_NAMESPACE_STORE_NAME)
-  ) {
-    try {
-      db.close();
-    } catch {
-      /* ignore */
-    }
-    throw new Error(
-      `IndexedDB "${dbName}" does not implement the v2 offline protocol`,
-    );
-  }
-
-  // 别的 Tab 要升级或删除这个库时，必须让出连接，否则对方会一直卡在 blocked
-  db.onversionchange = () => {
-    try {
-      db.close();
-    } catch {
-      /* ignore */
-    }
-  };
 
   const withStores = <T>(
     storeNames: readonly string[],
@@ -1111,47 +1007,29 @@ interface LegacySnapshot {
  * Read the v1 database without ever upgrading it.  Aborting an oldVersion=0
  * open avoids creating an empty legacy database for first-time 2.6 users.
  */
-function openLegacySnapshot(dbName: string): Promise<LegacySnapshot | null> {
-  return new Promise((resolve, reject) => {
-    let missing = false;
-    let request: IDBOpenDBRequest;
-    try {
-      request = indexedDB.open(dbName, 1);
-    } catch (error) {
-      reject(error);
-      return;
-    }
-    request.onupgradeneeded = (event) => {
-      if (event.oldVersion === 0) {
-        missing = true;
-        request.transaction?.abort();
-      }
-    };
-    request.onerror = () => {
-      if (missing) {
-        resolve(null);
-        return;
-      }
-      reject(request.error ?? new Error('legacy IndexedDB open failed'));
-    };
-    request.onblocked = () =>
-      reject(new Error('legacy IndexedDB open blocked'));
-    request.onsuccess = () => {
-      const db = request.result;
-      if (!db.objectStoreNames.contains('records')) {
-        db.close();
-        resolve(null);
-        return;
-      }
-      db.onversionchange = () => db.close();
-      let tx: IDBTransaction;
-      try {
-        tx = db.transaction('records', 'readonly');
-      } catch (error) {
-        db.close();
-        reject(error);
-        return;
-      }
+async function openLegacySnapshot(dbName: string): Promise<LegacySnapshot | null> {
+  const missing = new Error('legacy IndexedDB is absent');
+  let db: IDBDatabase;
+  try {
+    db = await openIndexedDatabase({
+      open: () => indexedDB.open(dbName, 1),
+      upgrade(_db, request, event) {
+        if (event.oldVersion === 0) {
+          request.transaction!.abort();
+          throw missing;
+        }
+      },
+      validate(database) {
+        if (!database.objectStoreNames.contains('records')) throw missing;
+      },
+    });
+  } catch (error) {
+    if (error === missing) return null;
+    throw error;
+  }
+  try {
+    return await new Promise<LegacySnapshot>((resolve, reject) => {
+      const tx = db.transaction('records', 'readonly');
       const records: OfflineRecord[] = [];
       const cursorRequest = tx.objectStore('records').openCursor();
       cursorRequest.onsuccess = () => {
@@ -1174,17 +1052,17 @@ function openLegacySnapshot(dbName: string): Promise<LegacySnapshot | null> {
           cursorRequest.error ?? new Error('legacy IndexedDB cursor failed'),
         );
       tx.onabort = () => {
-        db.close();
+        closeIndexedDatabase(db);
         reject(tx.error ?? new Error('legacy IndexedDB read aborted'));
       };
       tx.onerror = () => {
-        db.close();
+        closeIndexedDatabase(db);
         reject(tx.error ?? new Error('legacy IndexedDB read failed'));
       };
       tx.oncomplete = () =>
         resolve({
           records,
-          close: () => db.close(),
+          close: () => closeIndexedDatabase(db),
           deleteMigrated: (migratedRecords) =>
             new Promise<void>((resolveDelete, rejectDelete) => {
               if (migratedRecords.length === 0) {
@@ -1231,8 +1109,11 @@ function openLegacySnapshot(dbName: string): Promise<LegacySnapshot | null> {
                 );
             }),
         });
-    };
-  });
+    });
+  } catch (error) {
+    closeIndexedDatabase(db);
+    throw error;
+  }
 }
 
 async function migrateLegacyRecords(

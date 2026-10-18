@@ -1,3 +1,5 @@
+import { runOfflineOpenContract } from './offline-open-contract.mjs';
+
 // Shared by the isolated browser release gate and the Node/jsdom prerequisite.
 // In browsers modules are served verbatim from the packed candidate: no rebuild,
 // rebundle, pre-bound globals, mocks for IndexedDB, or disabling default hooks.
@@ -79,6 +81,17 @@ export async function runHostContract({ mode, loadModule = ref => import(ref), l
     check((await db.table('rows').get(1)).value === 'ok', 'Business storage failed');
     await db.delete();
     db = undefined;
+    if (mode !== 'native') {
+      const beforeOfflineLogs = logs.length;
+      const beforeOfflineReports = reportAttempts;
+      if (logger) {
+        check(logger.getPluginInstance('error-capture'), 'Global error capture was not installed');
+        check(logs.some(entry => entry.error?.evidence?.captureChannel === 'global'), 'Global capture control was not exercised');
+      }
+      await runOfflineOpenContract({ loadModule });
+      check(logs.length === beforeOfflineLogs && reportAttempts === beforeOfflineReports,
+        'SDK storage initialization produced a secondary global/wrapped error');
+    }
     await loadScript('/deps/react.js');
     await loadScript('/deps/react-dom.js');
     root = window.ReactDOM.createRoot(document.getElementById('app'));
