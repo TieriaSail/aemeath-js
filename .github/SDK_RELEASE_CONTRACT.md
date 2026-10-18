@@ -5,6 +5,28 @@ regression. Monitoring runs inside another application: a valid application
 operation must keep its native behavior when monitoring is enabled or fails.
 All engineering and release decisions follow this contract in main and dev.
 
+## Development baseline and release handoff
+
+- Before modifying either branch, verify the named local checkout's HEAD,
+  package/lockfile version and live remote branch, and locate the latest released
+  commit in that history. Record any unreleased commits or working changes.
+  A stale checkout containing copies of already released work is not a valid
+  development baseline. Back up and reconcile it before applying a new fix;
+  testing a temporary snapshot does not replace updating the actual checkout.
+- Record the released baseline separately from an authorized next version.
+  Update package.json and both root lockfile version fields together without
+  creating a commit or tag; do not reset a pending version to the released one.
+  New package metadata invalidates the previous candidate's acceptance.
+- After an authorized release, reconcile the named development checkout with
+  the published commit, preserving any genuinely unreleased work and backups.
+  If reconciliation is blocked, report the checkout as blocked for new work.
+  Do not treat a release worktree being current as completion of this handoff.
+- The maintainer's single external operating procedure is
+  aemeath-docs/archive/guides/AEMEATH_DEVELOPMENT_WORKFLOW.md. The three external
+  archives link to it; historical session instructions do not define alternatives.
+  Keep its revision history and this executable contract consistent when changing
+  the process, without weakening the acceptance layers below.
+
 ## Development before changing browser hooks
 
 1. State what the host operation does natively before implementing an optimization.

@@ -12,6 +12,7 @@
  * 注意：1.x backport 不引入 PlatformAdapter；KV 回退固定走浏览器 localStorage。
  */
 
+import { openIndexedDatabase } from '../../utils/indexedDbOpen';
 import type { LogEntry } from '../../types';
 import { getSdkSplitId } from '../../utils/splitIdentity';
 
@@ -64,8 +65,6 @@ export interface OfflineStore {
   close(): void;
 }
 
-/** IndexedDB open 超时：多 Tab `blocked` 或容器异常时不能无限等 */
-const IDB_OPEN_TIMEOUT_MS = 3000;
 const IDB_STORE_NAME = 'records';
 
 function toMeta(record: OfflineRecord): OfflineRecordMeta {
@@ -392,60 +391,19 @@ function hasIndexedDb(): boolean {
 }
 
 function openDatabase(dbName: string): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
-    let settled = false;
-    const finish = (fn: () => void) => {
-      if (settled) return;
-      settled = true;
-      fn();
-    };
-
-    let request: IDBOpenDBRequest;
-    try {
-      request = indexedDB.open(dbName, 1);
-    } catch (err) {
-      reject(err);
-      return;
-    }
-
-    // 放弃等待之后连接可能仍会打开。不主动关掉的话，这个没人持有的连接会一直
-    // 挂着，把别的 Tab 的版本升级 / 删库永久卡住。
-    let abandoned = false;
-    const abandon = (err: Error) =>
-      finish(() => {
-        abandoned = true;
-        reject(err);
-      });
-
-    const timer = setTimeout(() => abandon(new Error('IndexedDB open timed out')), IDB_OPEN_TIMEOUT_MS);
-
-    request.onupgradeneeded = () => {
-      const db = request.result;
+  return openIndexedDatabase({
+    open: () => indexedDB.open(dbName, 1),
+    upgrade(db) {
       if (!db.objectStoreNames.contains(IDB_STORE_NAME)) {
         db.createObjectStore(IDB_STORE_NAME, { keyPath: 'logId' });
       }
-    };
-    request.onsuccess = () => {
-      clearTimeout(timer);
-      const db = request.result;
-      if (abandoned) {
-        try {
-          db.close();
-        } catch {
-          /* ignore */
-        }
-        return;
+    },
+    validate(db) {
+      // A name collision must fail here, before handing out an unusable store.
+      if (!db.objectStoreNames.contains(IDB_STORE_NAME)) {
+        throw new Error(`IndexedDB "${dbName}" has no "${IDB_STORE_NAME}" object store`);
       }
-      finish(() => resolve(db));
-    };
-    request.onerror = () => {
-      clearTimeout(timer);
-      finish(() => reject(request.error ?? new Error('IndexedDB open failed')));
-    };
-    request.onblocked = () => {
-      clearTimeout(timer);
-      abandon(new Error('IndexedDB open blocked by another tab'));
-    };
+    },
   });
 }
 
@@ -458,26 +416,6 @@ function requestToPromise<T>(request: IDBRequest<T>): Promise<T> {
 
 export async function createIndexedDbStore(dbName: string): Promise<OfflineStore> {
   const db = await openDatabase(dbName);
-
-  // 同名库已经存在、但里面没有我们的 object store（多半是 dbName 撞上了宿主自己的库）。
-  // 这时每一次读写都会抛 NotFoundError，不如当场认输，让工厂降级到 KV 存储。
-  if (!db.objectStoreNames.contains(IDB_STORE_NAME)) {
-    try {
-      db.close();
-    } catch {
-      /* ignore */
-    }
-    throw new Error(`IndexedDB "${dbName}" has no "${IDB_STORE_NAME}" object store`);
-  }
-
-  // 别的 Tab 要升级或删除这个库时，必须让出连接，否则对方会一直卡在 blocked
-  db.onversionchange = () => {
-    try {
-      db.close();
-    } catch {
-      /* ignore */
-    }
-  };
 
   const withStore = <T>(
     mode: IDBTransactionMode,

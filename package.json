@@ -1,6 +1,6 @@
 {
   "name": "aemeath-js",
-  "version": "1.10.4",
+  "version": "1.10.5",
   "description": "A modular, type-safe logging system with plugin architecture",
   "keywords": [
     "logger",
