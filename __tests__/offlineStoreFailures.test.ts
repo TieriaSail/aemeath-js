@@ -438,10 +438,11 @@ describe('OfflineStore —— KV 更新回滚', () => {
       },
     };
     const store = createKeyValueStore(platform, '__rollback__');
+    const now = Date.now();
     const original: OfflineRecord = {
       logId: 'durable',
-      storedAt: Date.now(),
-      capturedAt: Date.now(),
+      storedAt: now,
+      capturedAt: now,
       priority: 1,
       bytes: 32,
       replayAttempts: 0,
@@ -449,7 +450,7 @@ describe('OfflineStore —— KV 更新回滚', () => {
         logId: 'durable',
         level: LogLevel.ERROR,
         message: 'keep the old copy',
-        timestamp: Date.now(),
+        timestamp: now,
       },
     };
     await store.put(original);
@@ -473,11 +474,13 @@ describe('OfflineStore —— KV 更新回滚', () => {
         values.delete(key);
       },
     };
+    const write = vi.spyOn(platform.storage, 'setItem');
     const store = createKeyValueStore(platform, '__silent_write__');
+    const now = Date.now();
     const record: OfflineRecord = {
       logId: 'missing-body',
-      storedAt: Date.now(),
-      capturedAt: Date.now(),
+      storedAt: now,
+      capturedAt: now,
       priority: 1,
       bytes: 32,
       replayAttempts: 0,
@@ -485,11 +488,12 @@ describe('OfflineStore —— KV 更新回滚', () => {
         logId: 'missing-body',
         level: LogLevel.ERROR,
         message: 'must not become an indexed ghost',
-        timestamp: Date.now(),
+        timestamp: now,
       },
     };
 
     await expect(store.put(record)).rejects.toThrow('write did not stick');
+    expect(write).toHaveBeenCalledWith('__silent_write__:r:missing-body', expect.any(String));
     expect(await store.get(record.logId)).toBeNull();
     expect(await store.loadMeta()).toEqual([]);
   });
@@ -509,10 +513,11 @@ describe('OfflineStore —— KV 更新回滚', () => {
       },
     };
     const store = createKeyValueStore(platform, '__clear_retry__');
+    const now = Date.now();
     const record: OfflineRecord = {
       logId: 'still-durable',
-      storedAt: Date.now(),
-      capturedAt: Date.now(),
+      storedAt: now,
+      capturedAt: now,
       priority: 1,
       bytes: 32,
       replayAttempts: 0,
@@ -520,7 +525,7 @@ describe('OfflineStore —— KV 更新回滚', () => {
         logId: 'still-durable',
         level: LogLevel.ERROR,
         message: 'keep indexed until deletion succeeds',
-        timestamp: Date.now(),
+        timestamp: now,
       },
     };
     await store.put(record);

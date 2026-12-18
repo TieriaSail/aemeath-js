@@ -454,6 +454,8 @@ describe('hydration 失败后插件必须落定', () => {
   it('hydrate 前收到永久拒收时也要留下删盘意图，不能在下次启动复活', async () => {
     const dbName = `hyd-terminal-${Math.random()}`;
     const seedId = 'seed-permanently-rejected';
+    const now = Date.now();
+    let seedStored = false;
     const real = storeModule.createOfflineStore;
     let releaseStore!: () => void;
     const gate = new Promise<void>((resolve) => {
@@ -464,8 +466,8 @@ describe('hydration 失败后插件必须落定', () => {
       const store = await real({ ...opts, dbName });
       await store.put({
         logId: seedId,
-        storedAt: Date.now(),
-        capturedAt: Date.now(),
+        storedAt: now,
+        capturedAt: now,
         priority: 100,
         bytes: 32,
         replayAttempts: 0,
@@ -473,9 +475,10 @@ describe('hydration 失败后插件必须落定', () => {
           logId: seedId,
           level: LogLevel.ERROR,
           message: 'seed',
-          timestamp: Date.now(),
+          timestamp: now,
         },
       });
+      seedStored = (await store.get(seedId))?.logId === seedId;
       await gate;
       return store;
     });
@@ -495,12 +498,13 @@ describe('hydration 失败后插件必须落定', () => {
         logId: seedId,
         level: LogLevel.ERROR,
         message: 'seed',
-        timestamp: Date.now(),
+        timestamp: now,
       },
       reason: 'no-retry',
     });
     releaseStore();
     await offline.whenReady();
+    expect(seedStored).toBe(true);
 
     vi.restoreAllMocks();
     const verify = await real({

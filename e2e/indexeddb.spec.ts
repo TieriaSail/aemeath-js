@@ -4,7 +4,7 @@
  * fake-indexeddb 跟真实实现的差别集中在事务时序、跨页面生命周期和配额上，
  * 而这三点正好是续传逻辑的全部要害。这里用真浏览器 + 真刷新来验。
  */
-import { test, expect, initSdk, openPage } from './fixture';
+import { test, expect, captureError, initSdk, openPage } from './fixture';
 
 test('用的是真的 IndexedDB，不是降级后端', async ({ page, collected }) => {
   void collected;
@@ -123,15 +123,12 @@ test('成功上报后磁盘上的副本要被清掉', async ({ page, collected }
   expect(pending, '上报成功了但磁盘副本还在，会越堆越多').toBe(0);
 });
 
-test('补传的日志带得到捕获时间和补传标记', async ({ page, context, collected }) => {
+test('恢复联网后上传的日志保留原始 logId 和捕获时间', async ({ page, context, collected }) => {
   await initSdk(page, { offlinePersistence: true });
   await page.waitForTimeout(500);
 
   await context.setOffline(true);
-  const capturedAt = Date.now();
-  await page.evaluate(() => {
-    window.__aemeath__.getAemeath().error('metadata check');
-  });
+  const captured = await captureError(page, 'metadata check');
   await page.waitForTimeout(1500);
   await context.setOffline(false);
 
@@ -142,7 +139,6 @@ test('补传的日志带得到捕获时间和补传标记', async ({ page, conte
     .toBe(true);
 
   const entry = collected.uploads.find((u) => u.message === 'metadata check')!;
-  // timestamp 必须是「当初出错的时刻」，不能被补传时刻覆盖，
-  // 否则线上排查时所有断网日志都会挤在恢复网络的那一秒。
-  expect(Number(entry.timestamp)).toBeLessThan(capturedAt + 5000);
+  expect(entry.logId).toBe(captured.logId);
+  expect(entry.timestamp).toBe(captured.timestamp);
 });

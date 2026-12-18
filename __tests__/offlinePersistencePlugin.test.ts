@@ -765,9 +765,13 @@ describe('OfflinePersistencePlugin', () => {
     await installWithDb(dbName);
     online = false;
     setOnLine(false);
+    const captured: Array<Pick<LogEntry, 'logId' | 'timestamp'>> = [];
+    logger.on('log', ({ message, logId, timestamp }) => {
+      if (message === 'survives restart') captured.push({ logId, timestamp });
+    });
     logger.error('survives restart');
+    expect(captured).toHaveLength(1);
     await settle();
-    const capturedAt = Date.now();
     expect(offline.getStatus().pending).toBe(1);
 
     // 模拟页面关闭后重开：内存队列彻底丢失，只剩持久副本
@@ -780,10 +784,8 @@ describe('OfflinePersistencePlugin', () => {
       .map((c) => c[0] as LogEntry)
       .find((log) => log.message === 'survives restart');
 
-    expect(replayed).toBeDefined();
+    expect(replayed).toMatchObject(captured[0]!);
     expect(replayed!.tags?.offlineReplay).toBe(true);
-    // 捕获时间保持原样，上传时间由 UploadPlugin 在发出瞬间写入
-    expect(replayed!.timestamp).toBeLessThanOrEqual(capturedAt);
     expect(replayed!.tags!.uploadedAt as number).toBeGreaterThanOrEqual(replayed!.timestamp);
     expect(offline.getStatus().pending).toBe(0);
     expect(offline.getStatus().replayed).toBeGreaterThanOrEqual(1);

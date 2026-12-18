@@ -1,7 +1,7 @@
 /**
  * 补传元数据 + beforeSend 整组丢弃 + Data URL 清洗（真浏览器）
  */
-import { test, expect, initSdk, openPage, ORIGIN } from './fixture';
+import { test, expect, captureError, initSdk, openPage, ORIGIN } from './fixture';
 import { build } from 'esbuild';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -29,12 +29,8 @@ test('跨页补传带 offlineReplay；uploadedAt 存在且不早于 timestamp', 
   await page.waitForTimeout(500);
 
   await context.setOffline(true);
-  const before = Date.now();
-  await page.evaluate(() => {
-    window.__aemeath__.getAemeath().error('replay meta');
-  });
+  const captured = await captureError(page, 'replay meta');
   await page.waitForTimeout(1000);
-  const afterCapture = Date.now();
 
   // 关页丢内存，只留磁盘 → 补传路径会打 offlineReplay
   await page.close();
@@ -87,13 +83,11 @@ test('跨页补传带 offlineReplay；uploadedAt 存在且不早于 timestamp', 
 
   const entry = collected.uploads.find((u) => u.message === 'replay meta')!;
   const tags = (entry.tags ?? {}) as Record<string, unknown>;
-  const ts = Number(entry.timestamp);
-
-  expect(ts).toBeGreaterThanOrEqual(before - 1000);
-  expect(ts).toBeLessThanOrEqual(afterCapture + 1000);
+  expect(entry.logId).toBe(captured.logId);
+  expect(entry.timestamp).toBe(captured.timestamp);
   expect(tags.offlineReplay).toBe(true);
   expect(typeof tags.uploadedAt).toBe('number');
-  expect(Number(tags.uploadedAt)).toBeGreaterThanOrEqual(ts);
+  expect(Number(tags.uploadedAt)).toBeGreaterThanOrEqual(captured.timestamp);
 });
 
 test('默认清洗会替换超大 Data URL，普通字段保留', async ({ page, collected }) => {

@@ -13,6 +13,7 @@ import { test as base, type Page, type Route } from '@playwright/test';
 import { build } from 'esbuild';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import type { LogEntry } from '../src/types';
 
 export const ORIGIN = 'https://aemeath.test';
 
@@ -116,6 +117,31 @@ export async function openPage(page: Page): Promise<void> {
   await page.waitForFunction(() => typeof window.__aemeath__ !== 'undefined');
 }
 
+type CapturedError = Pick<LogEntry, 'logId' | 'timestamp'>;
+
+/** 在页面内记录原始日志的身份和时间，供补传后逐项核对。 */
+export async function captureError(page: Page, message: string): Promise<CapturedError> {
+  return page.evaluate((text) => {
+    const logger = window.__aemeath__.getAemeath();
+    const captured: CapturedError[] = [];
+    const onLog = (value: unknown) => {
+      const { message, logId, timestamp } = value as LogEntry;
+      if (message === text) captured.push({ logId, timestamp });
+    };
+    logger.on('log', onLog);
+    try {
+      logger.error(text);
+    } finally {
+      logger.off('log', onLog);
+    }
+    const entry = captured[0];
+    if (captured.length !== 1 || !entry?.logId || !Number.isFinite(entry.timestamp)) {
+      throw new Error('预期捕获一条带有 logId 和时间戳的原始错误日志');
+    }
+    return entry;
+  }, message);
+}
+
 /**
  * 初始化 SDK，上报走 fetch 到 /collect
  *
@@ -159,6 +185,7 @@ declare global {
         info: (m: string, o?: unknown) => void;
         getPluginInstance: (n: string) => unknown;
         on: (e: string, fn: (p: unknown) => void) => void;
+        off: (e: string, fn: (p: unknown) => void) => void;
       };
       resetAemeath: () => void;
       isAemeathInitialized: () => boolean;
