@@ -1,5 +1,7 @@
 # UploadPlugin - 日志上传插件
 
+> 需要区分一次调用的过滤、入队、落盘和整组送达时，见[可选回执插件](./15-submission.md)。
+
 > 完全自定义的回调式上传，简单灵活
 
 > 💡 **隐私保护提示**：UploadPlugin 不内置脱敏。如需对每条日志做隐私过滤 / 字段裁剪，请使用 [`beforeSend` 钩子](./9-before-send.md)（v2.4.0+），它会在 UploadPlugin 接收日志**之前**生效。
@@ -9,6 +11,47 @@
 > `requestId` 每次尝试都会变化，只能用于链路排障，不能用于去重。
 
 ---
+
+## 按投递身份去重
+
+> 目标版本 `2.14.0-beta.0`。升级默认不安装独立插件。[按场景选择策略并验证安装](./13-deduplication.md)。
+
+同名埋点、不同报告或业务自行拆出的明细，可能恰好在同一轮排队。默认的
+`content` 策略沿用级别、消息和错误身份进行比较，不会比较业务正文或
+`tags.dedupKey`。同标题、同片数的 SDK 原生分片也可能按整组合并。
+需要独立保留每次调用时，可在首次初始化时选择级别。
+
+```ts
+import { initAemeath, type AemeathInitOptions } from 'aemeath-js';
+
+export function initReportLogs(options: AemeathInitOptions) {
+  return initAemeath({
+    ...options,
+    deduplication: { strategy: 'logId', levels: ['track', 'info'] },
+  });
+}
+```
+
+- 省略 `levels` 时选中全部级别，空数组不选中任何级别。未选级别仍按原规则合并。
+  SafeGuard 在创建日志前使用当时的级别，上传队列按过滤后实际入队的级别判断。
+  如果插件会改写级别，请同时考虑两个阶段。
+- 命中时 SafeGuard 仍统计频率、告警、保护递归和执行熔断，跳过高频同名合并。
+  队列保留不同的 `logId`。同一未完成投递重复入队仍由原条目负责，使用原有
+  成功或丢弃事件。原生分片任一片命中，整组免于按内容合并。
+- 策略在创建插件时复制，入队时固定。当前版本的上传缓存保留原选择，无标记的
+  旧缓存使用原规则，离线补传和异常证据继续豁免。已运行的上传插件不会被重复
+  `initAemeath` 热切换。首次只配置策略、稍后调用 `setUpload` 也有效。
+- 手动组装可使用 `logger.use(new DeduplicationPlugin(options))`，或给
+  `new UploadPlugin({ onUpload, deduplication: options })` 传配置。两种方式
+  都对同一 logger 的 SafeGuard 生效，独立插件优先。卸载后仅影响新入队条目。
+
+启用后可能增加流量和队列压力。容量、过滤、拆分、重试与持久化限制仍然有效。
+两次调用通常产生两个 ID。跨调用重投同一份报告时，业务方仍需提供稳定的报告和
+片号标识并核对服务端回执。禁止用每次变化的 `requestId` 判断业务重复。
+
+只在多次调用允许共享一次上传时选用 [`custom` 与逐条回执](./13-deduplication.md#多次调用可以共用一次上传时)。待发量仍按实际投递统计。
+
+可选的[压缩后分片](./14-payload-codec.md#压缩后按字节分片)以整组为一个队列条目，一次尝试会顺序调用多次上传回调。最后一片成功时，回调还需带上接收端确认的 `completedGroup`。
 
 ## 📦 核心特性
 
@@ -416,7 +459,7 @@ getAemeath().on('upload:drop', ({ log, reason }) => { /* ... */ });
 
 | 原因                | 什么时候出现                                       |
 | ------------------- | -------------------------------------------------- |
-| `no-retry`          | 服务端明确表示不必重试（`shouldRetry: false`）      |
+| `no-retry` | 明确不重试，或[仅清洗模式](./10-payload-sanitize.md)无法生成可序列化的日志 |
 | `max-retries`       | 仅 `offlinePolicy: 'legacy'`：重试预算耗尽         |
 | `queue-overflow`    | 队列超过 `maxSize`，挤掉优先级最低的日志            |
 | `cache-expired`     | 本地缓存中的日志超过 `cache.ttl`                    |
@@ -695,7 +738,7 @@ onUpload: async (log) => {
 
 `error.evidence.schemaVersion = 1` 的日志按独立发生保留，不参与上传队列的消息/栈内容去重。
 `occurrenceId` 关联一次观测，`errorObjectId` 关联运行时对象；都不替代 `logId` 的可靠投递身份。
-重试/补传沿用原 `logId` 和原 evidence。其余日志仍使用原有去重策略，SafeGuard 限流和
+重试/补传沿用原 `logId` 和原 evidence。其余日志默认使用原有去重策略，SafeGuard 限流和
 payload 拆分/拒绝策略保持生效。业务脱敏应在 beforeSend 中覆盖新增字段。
 
 拆分日志按整个 `splitId` 分组判断：任一分片携带错误证据或补传来源，整组都豁免内容去重。

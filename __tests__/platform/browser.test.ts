@@ -185,6 +185,30 @@ describe('createBrowserAdapter', () => {
       delete (window as any).__flushEarlyErrors__;
     });
 
+    it('does not claim an unrelated dispatch that happens to run a delayed callback', () => {
+      const frame = document.createElement('iframe');
+      document.body.appendChild(frame);
+      const host = frame.contentWindow! as Window & typeof globalThis;
+      let release: () => void = () => { throw Error('handoff missing'); };
+      const received = vi.fn();
+      vi.stubGlobal('window', host);
+      try {
+        const adapter = createBrowserAdapter();
+        Object.defineProperty(host, '__flushEarlyErrors__', { value: (callback: Function) => {
+          release = () => callback([{ type: 'error', message: 'prior' }]);
+        } });
+        host.addEventListener('error', () => release(), true);
+        const remove = adapter.errorCapture.onGlobalError(received);
+        adapter.earlyCapture.flush(vi.fn());
+        host.dispatchEvent(new host.ErrorEvent('error', { message: 'current', error: Error('current') }));
+        remove();
+        expect(received).toHaveBeenCalledWith(expect.objectContaining({ message: 'current' }));
+      } finally {
+        vi.unstubAllGlobals();
+        frame.remove();
+      }
+    });
+
     it('flush 应调用 __flushEarlyErrors__', () => {
       const mockFlush = vi.fn((cb: Function) => cb([]));
       (window as any).__flushEarlyErrors__ = mockFlush;

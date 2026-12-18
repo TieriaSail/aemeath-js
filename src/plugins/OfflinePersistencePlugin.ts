@@ -1,3 +1,5 @@
+import { PERSISTED } from './submission/registry';
+import { RECEIPTS } from './deduplication/receipts';
 /**
  * OfflinePersistence 插件 — 断网期间落盘，联网后自动补传
  *
@@ -1780,6 +1782,10 @@ export class OfflinePersistencePlugin implements AemeathPlugin {
     if (reason === 'cache-expired' && payload['source'] === 'upload-cache')
       return;
 
+    if (PERSISTABLE_DROP_REASONS.has(reason) && (!this.hydrated || this.storageOperational)) {
+      this.getUploadPlugin()?.[RECEIPTS]?.defer(log);
+    }
+
     // 补传出来的条目又被丢弃 → 计入失败次数，不再当作新日志重新落盘
     if (payload['source'] === OFFLINE_REPLAY_SOURCE) {
       // 但队列溢出不算"补传失败"：那是本地内存队列被别的日志挤爆了，
@@ -2268,13 +2274,15 @@ export class OfflinePersistencePlugin implements AemeathPlugin {
       return;
     }
 
-    const bytes = jsonBytes(log);
+    const sharedIds = this.getUploadPlugin()?.[RECEIPTS]?.snapshot(log, true);
+    const bytes = jsonBytes(log) + (sharedIds ? jsonBytes({ sharedIds }) : 0);
     if (!Number.isFinite(bytes)) {
       await this.rejectPersistRecord(log, 'storage-rejected', epoch);
       return;
     }
 
     const record: OfflineRecord = {
+      ...(sharedIds ? { sharedIds } : {}),
       logId: log.logId,
       storedAt: Date.now(),
       capturedAt: log.timestamp,
@@ -2379,6 +2387,7 @@ export class OfflinePersistencePlugin implements AemeathPlugin {
     const backend = this.store.backend;
     if (backend === 'indexeddb' || backend === 'localstorage') {
       try {
+        this.getUploadPlugin()?.[PERSISTED]?.(record.logId);
         this.logger?.emit('delivery:persisted', {
           logId: record.logId,
           capturedAt: record.capturedAt,
@@ -2576,6 +2585,7 @@ export class OfflinePersistencePlugin implements AemeathPlugin {
     // half of a split group.
     for (const record of records) {
       try {
+        this.getUploadPlugin()?.[PERSISTED]?.(record.logId);
         this.logger?.emit('delivery:persisted', {
           logId: record.logId,
           capturedAt: record.capturedAt,
@@ -3033,7 +3043,7 @@ export class OfflinePersistencePlugin implements AemeathPlugin {
     try {
       await upload.requeueCoordinated(
         deliveries.map(({ record, receipt }) => ({
-          log: this.markAsReplay(record.log),
+          log: this.markAsReplay(record),
           priority: record.priority || undefined,
           receipt,
         })),
@@ -3497,7 +3507,7 @@ export class OfflinePersistencePlugin implements AemeathPlugin {
     for (const { meta, record } of candidates) {
       if (!this.isEpoch(epoch) || this.getUploadPlugin() !== upload) return;
       this.inFlight.set(meta.logId, now);
-      upload.requeue(this.markAsReplay(record.log), {
+      upload.requeue(this.markAsReplay(record), {
         source: OFFLINE_REPLAY_SOURCE,
         priority: meta.priority || undefined,
       });
@@ -3510,9 +3520,11 @@ export class OfflinePersistencePlugin implements AemeathPlugin {
    * `timestamp`（捕获时刻）保持原样 —— 改掉它就再也分不清"当时发生"和
    * "网络恢复后补传"。发出时刻由 UploadPlugin 统一写入 `tags.uploadedAt`。
    */
-  private markAsReplay(log: LogEntry): LogEntry {
+  private markAsReplay({ log, sharedIds }: OfflineRecord): LogEntry {
     const tags: LogTags = { ...log.tags, offlineReplay: true };
-    return { ...log, tags };
+    const replay = { ...log, tags };
+    if (sharedIds) this.getUploadPlugin()?.[RECEIPTS]?.restore(replay, sharedIds, this.index);
+    return replay;
   }
 
   private async registerReplayFailure(log: LogEntry): Promise<void> {
@@ -3671,7 +3683,9 @@ export class OfflinePersistencePlugin implements AemeathPlugin {
 
   private async safeGet(logId: string): Promise<OfflineRecord | null> {
     try {
-      return (await this.store?.get(logId)) ?? null;
+      const record = (await this.store?.get(logId)) ?? null;
+      if (record?.sharedIds) this.getUploadPlugin()?.[RECEIPTS]?.restore(record.log, record.sharedIds, this.index);
+      return record;
     } catch (err) {
       this.debug('get failed:', err);
       throw err;

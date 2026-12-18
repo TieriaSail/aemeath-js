@@ -19,6 +19,10 @@ v2.4.0 解决的是同一个问题的三个面：**日志不应该因为网络�
 | `basic.ts`          | 最小配置：一行开启断网续传，重点是怎么写 `retryReason`   |
 | `observe-drops.ts`  | 三种方式拿到"哪条没送到、为什么"：回调 / 事件 / 计数     |
 | `tuning.ts`         | 全部可调项 + 每一项该在什么时候调                        |
+| [clean-only.ts](./clean-only.ts) | 仅关闭大小限制，保留附件清洗（目标版本 `2.14.0-beta.0`） |
+
+一般项目保留默认上限。需要整包时，先用 `compareSizePolicies(entry)` 在本地比较两种结果，再用完整请求验证接口和存储容量。
+`initWholeReports(options)` 应在首次初始化时调用。它作用于所有级别，不提供压缩。详见[接入与回退](../../docs/zh/10-payload-sanitize.md) · [English guide](../../docs/en/10-payload-sanitize.md)。
 
 ## 最重要的一件事：告诉 SDK 失败的原因
 

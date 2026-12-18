@@ -36,15 +36,11 @@ export function createLogger() {
     },
   });
 
-  // 1. 早期错误捕获（不配置 fallbackEndpoint）
-  logger.use(
-    new EarlyErrorCapturePlugin({
-      enabled: true,
-      // fallbackEndpoint 不配置，早期错误统一通过 UploadPlugin 上报 ✅
-    }),
-  );
+  // 原样升级保留默认内容合并。仅当同名业务事件需要逐条投递时，
+  // 在首条日志前按需加入 DeduplicationPlugin，见 ./12-deduplication/basic.ts。
+  // 接收端支持 whole-v1 后再选用整包编码，见 ./13-payload-codec/basic.ts。
 
-  // 2. 错误捕获
+  // 1. 错误捕获
   logger.use(
     new ErrorCapturePlugin({
       captureConsoleError: true,
@@ -53,11 +49,11 @@ export function createLogger() {
     }),
   );
 
-  // 3. 载荷清洗（用 initAemeath 时默认安装，手动装配需自己 use）
+  // 2. 载荷清洗（用 initAemeath 时默认安装，手动装配需自己 use）
   //    Data URL / Blob 换成短占位符，超大日志按字段拆多条，避免撑爆接口和存储
   logger.use(new PayloadSanitizePlugin());
 
-  // 4. 统一上传（早期错误和正常日志都走这里）
+  // 3. 统一上传（早期错误和正常日志都走这里）
   logger.use(
     new UploadPlugin({
       // 自定义上传逻辑 - 返回 UploadResult
@@ -108,7 +104,7 @@ export function createLogger() {
       // 自定义优先级
       getPriority: (log) => {
         // 早期错误优先级更高
-        if (log.tags?.earlyError) {
+        if (log.tags?.source === 'early-error') {
           return 10;
         }
 
@@ -145,10 +141,12 @@ export function createLogger() {
     }),
   );
 
-  // 5. 断网续传（必须在 UploadPlugin 之后安装）
+  // 4. 断网续传（必须在 UploadPlugin 之后安装）
   //    断网期间落盘 IndexedDB，网络恢复后自动补传
   logger.use(new OfflinePersistencePlugin());
 
+  // 安装时立即交接启动错误，放在所有参与处理的插件之后。
+  logger.use(new EarlyErrorCapturePlugin());
   return logger;
 }
 
@@ -162,15 +160,8 @@ export function createLogger() {
 export function createLoggerWithFallback() {
   const logger = new AemeathLogger();
 
-  // 配置保底端点
-  logger.use(
-    new EarlyErrorCapturePlugin({
-      enabled: true,
-      fallbackEndpoint: '/api/logs/early-fallback', // 保底端点
-      fallbackTimeout: 30000, // 30秒后使用保底端点
-    }),
-  );
-
+  // 在构建插件中配置 fallbackEndpoint 和 fallbackTimeout。
+  // 在运行时插件上设置它们无法改变已注入的 HTML 脚本。
   logger.use(new ErrorCapturePlugin());
 
   // 正常上传
@@ -218,6 +209,8 @@ export function createLoggerWithFallback() {
     }),
   );
 
+  // 安装时立即交接启动错误，放在所有参与处理的插件之后。
+  logger.use(new EarlyErrorCapturePlugin());
   return logger;
 }
 
@@ -252,11 +245,11 @@ POST /api/logs
   "message": "...",
   "timestamp": 123456,
   "tags": {
-    "earlyError": true,  // 标记早期错误
-    "type": "error"
+    "source": "early-error"
   },
-  "context": {
-    "device": { ... }
+  "error": {
+    "type": "error",
+    "value": "startup probe"
   }
 }
 
@@ -307,26 +300,5 @@ module.exports = {
 };
 */
 
-// ==================== 对比：不推荐的配置 ====================
-
-/*
-❌ 不推荐：配置 fallbackEndpoint
-
-为什么不推荐？
-
-1. 需要维护两个接口：
-   - /api/logs（正常日志）
-   - /api/logs/early-fallback（早期错误保底）
-
-2. 格式可能不一致：
-   - 正常日志：{ level, message, timestamp }
-   - 早期错误：{ errors: [...], type: 'early-error-fallback' }
-
-3. 认证可能不一致：
-   - 正常日志：使用动态 token
-   - 早期错误：无法使用动态 token（脚本注入时就固定了）
-
-4. 实际需求不大：
-   - Logger 初始化失败的概率 < 0.1%
-   - 即使失败，用户通常会刷新页面
-*/
+// 如果需要覆盖主包未加载的情况，在上述构建配置中额外指定 fallbackEndpoint。
+// 兜底脚本先于主包运行，需单独核对接收格式、隐私保护和认证方式。

@@ -1,6 +1,6 @@
 {
   "name": "aemeath-js",
-  "version": "2.8.1-beta.0",
+  "version": "2.14.0-beta.0",
   "description": "A modular, type-safe logging system with plugin architecture",
   "keywords": [
     "logger",
@@ -38,6 +38,11 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js",
       "require": "./dist/index.cjs"
+    },
+    "./payload-codec": {
+      "types": "./dist/payload-codec.d.ts",
+      "import": "./dist/payload-codec.js",
+      "require": "./dist/payload-codec.cjs"
     },
     "./core/Logger": {
       "types": "./dist/core/Logger.d.ts",
@@ -190,7 +195,7 @@
     "prepublishOnly": "npm run verify",
     "generate:error-capture": "node scripts/generate-error-capture.mjs",
     "test:artifacts": "node scripts/verify-event-receiver.mjs",
-    "test:release:package": "node scripts/release-candidate.mjs create && node scripts/verify-event-receiver.mjs \"\" .release-candidate/package && node scripts/verify-host-startup.mjs && node scripts/verify-crash-artifacts.mjs && node scripts/build-crash-consumers.mjs && node scripts/verify-release-barriers.mjs",
+    "test:release:package": "node scripts/release-candidate.mjs create && node scripts/verify-event-receiver.mjs \"\" .release-candidate/package && node scripts/verify-host-startup.mjs && node scripts/verify-deduplication.mjs && node scripts/verify-payload-sanitize.mjs && node scripts/verify-payload-codec.mjs && node scripts/verify-crash-artifacts.mjs && node scripts/build-crash-consumers.mjs && node scripts/verify-release-barriers.mjs",
     "test:release:browser": "playwright test --config=playwright.release.config.ts"
   },
   "dependencies": {
@@ -240,6 +245,7 @@
     "@vue/test-utils": "2.4.6",
     "fake-indexeddb": "^6.2.5",
     "jsdom": "28.1.0",
+    "pako": "2.2.0",
     "react": "18.3.1",
     "react-dom": "18.3.1",
     "terser": "5.46.0",

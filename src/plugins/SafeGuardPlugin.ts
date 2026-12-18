@@ -1,3 +1,5 @@
+import { FINALIZER, type FinalizerHost } from '../core/finalization';
+import { isSubmitting } from '../core/submission';
 import { isPreparingObservation } from '../core/observation';
 /**
  * SafeGuard 插件 - 智能日志保护
@@ -24,6 +26,7 @@ import type {
   LogOptions,
 } from '../types';
 import { PluginPriority } from '../types';
+import { resolvePolicy } from './deduplication/policy';
 import { errorIdentity } from '../utils/errorIdentity';
 import type { PlatformAdapter } from '../platform/types';
 
@@ -298,6 +301,11 @@ export class SafeGuardPlugin implements AemeathPlugin {
 
     // A durable producer owns replay; never park/merge an unprepared observation.
     if (isPreparingObservation()) { this.droppedCount++; return false; }
+    // No logId exists yet. Independent calls must never enter the merge window.
+    // Recursion, breaker, rate accounting and durable preparation still run above.
+    // A delayed aggregate cannot honor the admission decision of an individual
+    // ticket. The normal queue still applies its configured deduplication policy.
+    if (isSubmitting(this.logger) || resolvePolicy(this.logger)?.(level)) return;
     const hash = this.computeHash(level, message, options);
 
     // 重复日志 → 合并计数
@@ -482,7 +490,10 @@ export class SafeGuardPlugin implements AemeathPlugin {
   private handleBlocked(level: LogLevel, message: string, options: LogOptions): void {
     this.droppedCount++;
 
-    if (isPreparingObservation() || this.config.mode === 'standard') {
+    // A parked call would replay after reporting it filtered. With a terminal
+    // codec it would also retain input before redaction, even across restarts.
+    if (isPreparingObservation() || this.config.mode === 'standard' || isSubmitting(this.logger)
+        || (this.logger as FinalizerHost | null)?.[FINALIZER]) {
       return;
     }
 

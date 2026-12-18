@@ -1,3 +1,5 @@
+import { SUBMIT, SUBMITTING, type SubmissionTrace } from './submission';
+import { FINALIZER, type FinalizationAttempt, type LogFinalizer } from './finalization';
 import { observationMetadata, observationPreparation, capturePreparation, rejectObservation } from './observation';
 import type { ObservationInput, ObservationResult } from './observation';
 import { claimPlugin, transitionPlugin, releasePlugin, ownershipToken } from './pluginOwnership';
@@ -117,7 +119,11 @@ export class AemeathLogger implements AemeathInterface {
   private readonly installingPluginNames = new Set<string>();
   private readonly eventListeners: EventListeners = new Map();
   private readonly logListeners: Set<LogListener> = new Set();
+  /** @internal Optional terminal boundary installed by a plugin. */
+  [FINALIZER]?: LogFinalizer;
   private readonly pluginInstances: AemeathPlugin[] = [];
+  private pipelineRevision = 0;
+  private [SUBMITTING]?: boolean;
   private enableConsole: boolean;
   private destroyed = false;
   private staticContext: LogContext = {};
@@ -183,15 +189,53 @@ export class AemeathLogger implements AemeathInterface {
     message: string,
     options: LogOptions = {},
     observation?: ObservationInput,
+    submission?: SubmissionTrace,
   ): LogEntry[] | void {
     if (this.destroyed) return;
 
+    // A hook can synchronously issue a separate ordinary log or submission.
+    // Shadow only when switching between the two modes, including on throw.
+    const previous = this[SUBMITTING];
+    if (!!previous === !!submission) return this.runPipeline(level, message, options, observation, submission);
+    this[SUBMITTING] = !!submission;
+    try { return this.runPipeline(level, message, options, observation, submission); }
+    finally { this[SUBMITTING] = previous; }
+  }
+
+  private runPipeline(
+    level: LogLevel, message: string, options: LogOptions, observation?: ObservationInput, submission?: SubmissionTrace,
+  ): LogEntry[] | void {
+    const finalizer = this[FINALIZER];
+    if (!finalizer) return this.processLog(level, message, options, observation, submission);
+    const attempt: FinalizationAttempt = { level, stage: 'configuration' };
+    const parent = finalizer.current;
+    try {
+      finalizer.current = attempt;
+      if (!finalizer.ready()) throw new Error('Finalizer unavailable');
+      attempt.stage = 'pipeline';
+      return this.processLog(level, message, options, observation, submission, finalizer, attempt);
+    } catch {
+      rejectObservation();
+      try { finalizer.failed(attempt); } catch { /* diagnostics cannot restore plaintext */ }
+      return;
+    } finally {
+      finalizer.current = parent;
+    }
+  }
+
+  private processLog(
+    level: LogLevel, message: string, options: LogOptions, observation?: ObservationInput,
+    submission?: SubmissionTrace, finalizer?: LogFinalizer, attempt?: FinalizationAttempt,
+  ): LogEntry[] | void {
+    // A reentrant uninstall must not skip the sanitizer or a redaction hook.
+    const revision = this.pipelineRevision;
+    const pipeline = finalizer || submission ? this.pluginInstances.slice() : this.pluginInstances;
     // Phase 1: beforeLog 管道 — 遍历插件，允许拦截或修改参数
     let currentLevel = level;
     let currentMessage = message;
     let currentOptions = options;
 
-    for (const plugin of this.pluginInstances) {
+    for (const plugin of pipeline) {
       if (!plugin.beforeLog) continue;
       try {
         const result: BeforeLogResult = plugin.beforeLog(
@@ -199,8 +243,9 @@ export class AemeathLogger implements AemeathInterface {
           currentMessage,
           currentOptions,
         );
-        if (observation && ignoreAsyncResult(result)) { rejectObservation(); return; }
+        if ((observation || finalizer || submission) && ignoreAsyncResult(result)) throw new Error('Asynchronous log hook');
         if (result === false) {
+          if (submission) submission.filteredBy = plugin.name;
           return;
         }
         if (
@@ -212,6 +257,7 @@ export class AemeathLogger implements AemeathInterface {
           currentOptions = result.options;
         }
       } catch (err) {
+        if (finalizer || submission) throw err;
         if (observation) { rejectObservation(); return; }
         this.debugWarn(`Plugin "${plugin.name}" beforeLog error:`, err);
       }
@@ -241,13 +287,19 @@ export class AemeathLogger implements AemeathInterface {
       if (observation.environment !== undefined) entry.environment = observation.environment;
     }
 
+    if (submission) submission.originalId = entry.logId;
+    if (attempt) {
+      attempt.logId = entry.logId;
+      attempt.timestamp = entry.timestamp;
+    }
+
     // Phase 3: afterLog 管道 — 遍历插件，允许修改、拦截或扇出 entry
     //
     // 绝大多数情况下 entries 始终只有一条；返回数组的插件（如 PayloadSanitizePlugin
     // 把超限日志按字段拆成多条）会让后续插件对每个分片各执行一次。
     let entries: LogEntry[] = [entry];
 
-    for (const plugin of this.pluginInstances) {
+    for (const plugin of pipeline) {
       if (!plugin.afterLog) continue;
 
       const next: LogEntry[] = [];
@@ -260,9 +312,23 @@ export class AemeathLogger implements AemeathInterface {
         let explicitlyFiltered = false;
         try {
           const result: AfterLogResult = plugin.afterLog(current);
+          // A single-record finalizer has no partial recovery or fan-out semantics.
+          if (finalizer) {
+            if (result === false || (Array.isArray(result) && result.length === 0)) {
+              if (submission) submission.filteredBy = plugin.name;
+              return;
+            }
+            if (Array.isArray(result) && result.length !== 1) throw new Error('Unexpected fan-out');
+            const value = Array.isArray(result) ? result[0] : result === undefined ? current : result;
+            if (ignoreAsyncResult(value) || !this.isValidEntry(value)) throw new Error('Expected one valid log');
+            next.push(value);
+            continue;
+          }
+          if (submission && ignoreAsyncResult(result)) throw new Error('Asynchronous log hook');
           if (observation && ignoreAsyncResult(result)) { rejectObservation(); return; }
           if (result === false || (Array.isArray(result) && result.length === 0)) {
             explicitlyFiltered = true;
+            if (submission) submission.filteredBy = plugin.name;
             // false 和空数组都表示拦截；若为分片，整组一起拦截。
             //
             // 用户写 beforeSend 时想的是"这条日志不要发"，可拆分之后钩子是按分片
@@ -278,11 +344,13 @@ export class AemeathLogger implements AemeathInterface {
           if (Array.isArray(result)) {
             let kept = 0;
             for (const item of result) {
+              if (submission && ignoreAsyncResult(item)) throw new Error('Asynchronous log item');
               if (observation && ignoreAsyncResult(item)) { rejectObservation(); continue; }
               if (this.isValidEntry(item)) {
                 next.push(item);
                 kept++;
               } else {
+                if (submission) throw new Error('Invalid submission entry');
                 if (observation) rejectObservation();
                 this.warnInvalidAfterLog(plugin.name);
               }
@@ -297,6 +365,7 @@ export class AemeathLogger implements AemeathInterface {
             if (this.isValidEntry(result)) {
               next.push(result);
             } else {
+              if (submission) throw new Error('Invalid submission entry');
               if (observation) rejectObservation();
               this.warnInvalidAfterLog(plugin.name);
               next.push(current);
@@ -306,6 +375,7 @@ export class AemeathLogger implements AemeathInterface {
 
           next.push(current);
         } catch (err) {
+          if (finalizer || submission) throw err;
           if (observation) { rejectObservation(); return; }
           this.debugWarn(`Plugin "${plugin.name}" afterLog error:`, err);
           // Filtering has already been requested. If its group cannot be identified,
@@ -332,13 +402,14 @@ export class AemeathLogger implements AemeathInterface {
         entries = kept;
       }
 
-      if (entries.length === 0) return;
+      if (entries.length === 0 || submission?.filteredBy !== undefined) return;
 
       // 扇出是会**相乘**的：每个插件都返回 N 条，k 个插件就是 N^k。
       // 一次 logger.error() 变成几百条日志意味着几百次监听器回调、几百个
       // 上传请求，足以把宿主页面和后端一起拖垮。超限就截断并告警。
       // 截断必须保完整 splitId 组，否则后端会收到拼不回来的残片。
       if (entries.length > MAX_FANOUT_ENTRIES) {
+        if (submission) return;
         if (observation) { rejectObservation(); return; }
         const kept = truncateFanoutPreservingSplits(entries, MAX_FANOUT_ENTRIES);
         this.warnFanoutCapped(plugin.name, entries.length, kept.length);
@@ -346,8 +417,18 @@ export class AemeathLogger implements AemeathInterface {
       }
     }
 
+    if (finalizer && attempt) {
+      if (entries.length !== 1 || this[FINALIZER] !== finalizer || !finalizer.ready()) throw new Error('Pipeline changed');
+      attempt.stage = 'encoding';
+      const result = finalizer.transform(entries[0]!, attempt);
+      if (this.destroyed || this[FINALIZER] !== finalizer || !finalizer.ready() || !this.isValidEntry(result)) throw new Error('Invalid finalization');
+      entries = [result];
+    }
     if (observation) return this.destroyed ? undefined : entries;
 
+    // Uninstalling a plugin can clear its hook even in our pipeline snapshot.
+    // Reject the call if a previously required redactor may have been skipped.
+    if (submission && (this.destroyed || revision !== this.pipelineRevision || !submission.prepare(entries))) return;
     const listenerSnapshot = Array.from(this.logListeners);
 
     for (const finalEntry of entries) {
@@ -365,6 +446,12 @@ export class AemeathLogger implements AemeathInterface {
         }
       }
     }
+  }
+
+  /** @internal Route one opted-in call through the normal synchronous pipeline. */
+  public [SUBMIT](owner: AemeathPlugin, trace: SubmissionTrace, level: LogLevel, message: string, options?: LogOptions): void {
+    if (this.destroyed || !this.pluginInstances.includes(owner) || !ownershipToken(owner, this)) return;
+    this.log(level, message, options, undefined, trace);
   }
 
   /** @internal Original-page identity without evaluating application context. */
@@ -721,6 +808,7 @@ export class AemeathLogger implements AemeathInterface {
       if (this.destroyed) return this;
       this.pluginInstances.splice(insertAt, 0, plugin);
       this.plugins.set(metadata.name, metadata);
+      this.pipelineRevision++;
       registered = true;
       transitionPlugin(plugin, this, 'active', ownership);
       // Installation callbacks may now uninstall and replace this registration.
@@ -906,6 +994,7 @@ export class AemeathLogger implements AemeathInterface {
     // not remove a neighbour, and a replacement owns its own registration.
     if (idx !== -1) this.pluginInstances.splice(idx, 1);
     this.plugins.delete(name);
+    this.pipelineRevision++;
     const ownership = plugin ? ownershipToken(plugin, this) : null;
     if (plugin && ownership) {
       transitionPlugin(plugin, this, 'uninstalling', ownership);

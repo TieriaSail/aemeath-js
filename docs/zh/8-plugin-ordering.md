@@ -1,5 +1,7 @@
 # 8. 插件执行顺序（Plugin Ordering）
 
+> 可选的[整包压缩插件](./14-payload-codec.md)在所有普通 `afterLog` 和明文脱敏之后、监听器及落盘之前执行。启用编码或使用[单次提交回执](./15-submission.md)时，脱敏钩子抛错、返回异步或非法结果都会阻止传递。下文的默认回退适用于未启用编码的普通调用。
+
 > 适用版本：`aemeath-js@2.4.0+`
 > 之前版本不支持 `priority` 字段，所有插件按 `use()` 调用顺序执行（即等同于 `priority: 0` 全相同）。
 
@@ -45,7 +47,7 @@ interface AemeathPlugin {
 
 完整排序规则：
 
-1. **数值越小越先执行**（同时影响 `install` / `beforeLog` / `afterLog` / `uninstall`）
+1. **数值越小，`beforeLog` 和 `afterLog` 越先执行**。`use()` 当场执行 `install`，之后才按优先级注册。
 2. **相同 priority 按 `use()` 调用顺序执行**（稳定排序）
 3. **未声明 `priority` 的插件 = 0**（与 v2.3 及之前完全一致，向下兼容）
 
@@ -86,9 +88,11 @@ export const PluginPriority = {
 | `BrowserApiErrorsPlugin` | `EARLIEST` (-1000) | 必须在所有插件 install 之前 wrap 浏览器 API |
 | `ErrorCapturePlugin` | `EARLY` (-100) | 错误捕获，需要尽早拦截 |
 | `SafeGuardPlugin` | `EARLY` (-100) | 频率限制 / 重复合并，需在消费前生效 |
+| [`DeduplicationPlugin`](./13-deduplication.md) | `NORMAL` (0) | 可选的共享策略，无日志钩子。在第一条业务日志前装好即可 |
+| [`SubmissionPlugin`](./15-submission.md) | `NORMAL` (0) | 无日志钩子，调用 `submit` 前安装回执和上传插件即可 |
 | `NetworkPlugin` | `NORMAL` (0) | 普通功能插件 |
 | `PerformancePlugin` | `NORMAL` (0) | 普通功能插件 |
-| `EarlyErrorCapturePlugin` | `NORMAL` (0) | 普通功能插件 |
+| `EarlyErrorCapturePlugin` | `NORMAL` (0) | 安装时同步交接缓存，[手动组装时最后安装](./2-early-error-capture.md) |
 | `UploadPlugin` | `LATE` (100) | 消费类，处于管道末端 |
 | `OfflinePersistencePlugin`（v2.5.0+） | `LATE + 1` (101) | 只监听 UploadPlugin 的事件，不参与日志管道 |
 | `PayloadSanitizePlugin`（v2.5.0+） | `LATEST - 100` (900) | 采集插件之后、`beforeSend` 之前：写脱敏时面对的已是清洗过的骨架 |
@@ -221,7 +225,7 @@ class MyUpload extends UploadPlugin {
 
 ### Q4：`priority` 影响 `uninstall` 顺序吗？
 
-是的。`uninstall` 也按 `priority` 顺序倒序执行（与 `install` 相反），保证依赖关系不会被破坏。
+`logger.uninstall(name)` 立即卸载指定插件。`logger.destroy()` 按钩子执行顺序的逆序卸载，优先级数值大的先卸载，同优先级后注册的先卸载。
 
 ### Q5：如果两个第三方插件冲突怎么办？
 

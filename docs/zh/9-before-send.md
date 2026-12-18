@@ -1,5 +1,7 @@
 # 9. `beforeSend` — 全链路日志最终拦截（隐私脱敏 / 过滤 / 字段补充）
 
+> 可选的[整包压缩插件](./14-payload-codec.md)在所有普通 `afterLog` 和明文脱敏之后、监听器及落盘之前执行。启用编码或使用[单次提交回执](./15-submission.md)时，脱敏钩子抛错、返回异步或非法结果都会阻止传递。下文的默认回退适用于未启用编码的普通调用。
+
 > 适用版本：`aemeath-js@2.4.0+`
 > 命名参考 [Sentry `beforeSend`](https://docs.sentry.io/platforms/javascript/configuration/filtering/#using-beforesend)。
 

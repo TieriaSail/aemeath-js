@@ -2,6 +2,8 @@
 export const browserContracts = [
   ...['native', 'plugin-default', 'singleton-default', 'singleton-dependency-first', 'iife-default', 'reporter-failure']
     .map(mode => ({ title: `packed candidate preserves business startup: ${mode}`, file: 'host-startup.spec.ts' })),
+  { title: 'packed early errors reach the configured pipeline and survive restart', file: 'host-startup.spec.ts' },
+  { title: 'packed payload delivery survives IndexedDB restart and rollback', file: 'host-startup.spec.ts' },
   ...['vite', 'webpack', 'rsbuild'].map(builder => ({ title: `crash packed production consumer: ${builder}`, file: 'crash-detection.spec.ts' })),
   ...['crash recovery: visible stale record and hidden suppression',
     'crash delivery: prepared replay keeps identity and retry boundary',

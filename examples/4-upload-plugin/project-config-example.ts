@@ -26,14 +26,7 @@ export const logger = new AemeathLogger({
 // 1. Error Capture
 logger.use(new ErrorCapturePlugin());
 
-// 2. Early Error Capture
-logger.use(
-  new EarlyErrorCapturePlugin({
-    enabled: true,
-  }),
-);
-
-// 3. Upload Plugin (NEW - Callback-based)
+// 2. Upload Plugin (NEW - Callback-based)
 logger.use(
   new UploadPlugin({
     // Upload callback - complete control over how logs are uploaded
@@ -157,6 +150,9 @@ if (process.env['NODE_ENV'] === 'production') {
     }
   });
 }
+
+// 3. Installing this plugin immediately forwards the pre-init buffer.
+logger.use(new EarlyErrorCapturePlugin());
 
 // ==================== Helper Functions ====================
 

@@ -1,5 +1,7 @@
 # 8. Plugin Ordering
 
+> The optional [whole-report codec](./14-payload-codec.md) runs after ordinary `afterLog` and plaintext redaction, before listeners and persistence. When using the codec or [submission tickets](./15-submission.md), throwing, asynchronous or invalid redaction results block delivery. The default fallback below applies to ordinary calls without a codec.
+
 > Available since `aemeath-js@2.4.0`.
 > Earlier versions did not support `priority` and ran all plugins in `use()` call order (equivalent to all plugins having `priority: 0`).
 
@@ -45,7 +47,7 @@ interface AemeathPlugin {
 
 Full rules:
 
-1. **Lower numbers run first** (applies to `install` / `beforeLog` / `afterLog` / `uninstall`)
+1. **Lower numbers run first for `beforeLog` and `afterLog`**. `use()` calls `install` immediately, then registers the plugin by priority.
 2. **Same priority preserves `use()` call order** (stable sort)
 3. **Plugins without `priority` are treated as `0`** (fully backward compatible with v2.3 and earlier)
 
@@ -86,9 +88,11 @@ export const PluginPriority = {
 | `BrowserApiErrorsPlugin` | `EARLIEST` (-1000) | Must wrap browser APIs before any other plugin installs |
 | `ErrorCapturePlugin` | `EARLY` (-100) | Error capture, must intercept early |
 | `SafeGuardPlugin` | `EARLY` (-100) | Rate limiting / dedup, must take effect before consumption |
+| [`DeduplicationPlugin`](./13-deduplication.md) | `NORMAL` (0) | Optional shared policy with no log hooks. Install before the first relevant event |
+| [`SubmissionPlugin`](./15-submission.md) | `NORMAL` (0) | No log hooks. Install both the ticket and upload plugins before calling `submit` |
 | `NetworkPlugin` | `NORMAL` (0) | Regular functional plugin |
 | `PerformancePlugin` | `NORMAL` (0) | Regular functional plugin |
-| `EarlyErrorCapturePlugin` | `NORMAL` (0) | Regular functional plugin |
+| `EarlyErrorCapturePlugin` | `NORMAL` (0) | Consumes the buffer on installation. [Install last when assembling manually](./2-early-error-capture.md). |
 | `UploadPlugin` | `LATE` (100) | Consumer at the end of the pipeline |
 | `OfflinePersistencePlugin` (v2.5.0+) | `LATE + 1` (101) | Only listens to UploadPlugin events; not part of the log pipeline |
 | `PayloadSanitizePlugin` (v2.5.0+) | `LATEST - 100` (900) | After capture plugins, before `beforeSend`, so redaction sees a sanitized skeleton |
@@ -223,7 +227,7 @@ class MyUpload extends UploadPlugin {
 
 ### Q4: Does `priority` affect `uninstall` order?
 
-Yes. `uninstall` runs in **reverse priority order** to preserve dependency relationships.
+`logger.uninstall(name)` removes the named plugin immediately. `logger.destroy()` reverses hook order, removing higher priorities first and breaking ties by most recent registration.
 
 ### Q5: What if two third-party plugins conflict?
 

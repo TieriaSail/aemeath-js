@@ -9,6 +9,7 @@
     "baseUrl": ".",
     "paths": {
       "aemeath-js": ["./src/index.ts"],
+      "aemeath-js/payload-codec": ["./src/payload-codec/index.ts"],
       "aemeath-js/parser": ["./src/parser/index.ts"],
       "aemeath-js/core/Logger": ["./src/core/Logger.ts"],
       "aemeath-js/plugins/*": ["./src/plugins/*"],
@@ -19,6 +20,9 @@
     "src/**/*.ts",
     "src/**/*.tsx",
     "examples/9-before-send/*.ts",
+    "examples/12-deduplication/*.ts",
+    "examples/13-payload-codec/*.ts",
+    "examples/14-submission/*.ts",
     "examples/11-crash-detection/*.ts",
     "examples/10-offline-resilience/*.ts",
     "examples/recommended-config.ts",

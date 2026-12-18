@@ -39,7 +39,7 @@ initAemeath({
   },
 
   // 载荷清洗（默认启用）。默认 60000 字节是按 MySQL TEXT 列（65535）
-  // 留出信封余量倒推的；后端用 MEDIUMTEXT / MongoDB 可以放心调高
+  // 留出信封余量倒推的。确认接口与存储容量后再调高，整包接入见 clean-only.ts。
   payloadSanitize: { maxBytes: 60_000 },
 
   offlinePersistence: {

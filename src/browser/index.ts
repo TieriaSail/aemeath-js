@@ -27,7 +27,12 @@ import {
   type OfflinePersistencePluginOptions,
 } from '../plugins/OfflinePersistencePlugin';
 import { purgeBrowserOfflinePersistenceStorage as purgeOfflinePersistenceStorage } from '../plugins/offline/BrowserOfflinePersistencePurge';
+import { installPayloadCodec, readPayloadCodec } from '../plugins/installPayloadCodec';
+import type { PayloadCodecPluginOptions } from '../plugins/PayloadCodecPlugin';
 import { PayloadSanitizePlugin } from '../plugins/PayloadSanitizePlugin';
+import { SubmissionPlugin } from '../plugins/SubmissionPlugin';
+import { DeduplicationPlugin, type DeduplicationOptions } from '../plugins/DeduplicationPlugin';
+import { readDeduplication } from '../plugins/deduplication/policy';
 import { SafeGuardPlugin } from '../plugins/SafeGuardPlugin';
 import { detectPlatform } from '../platform/detect';
 import { PluginPriority } from '../types';
@@ -66,6 +71,9 @@ const LOG_LEVEL_ORDER: Record<string, number> = {
 };
 
 export interface BrowserLoggerOptions {
+  /** Defaults to content merging. Set strategy to logId to preserve independent deliveries. */
+  deduplication?: DeduplicationOptions;
+
   /** 上报函数 */
   upload?: (log: LogEntry) => UploadResult | void | Promise<UploadResult | void>;
   /** 断网续传；配置 upload 时默认开启，可显式传 `false` 关闭 */
@@ -77,12 +85,16 @@ export interface BrowserLoggerOptions {
   /** 是否启用安全保护 @default true */
   safeGuard?: boolean;
   /**
-   * 是否启用载荷清洗 @default true
+   * 是否启用载荷清洗。`{ maxBytes: false }` 保留清洗，只关闭体积限制。 @default true
    *
    * 关掉之后 Data URL、Blob、超大字段会原样进入上报，可能被服务端 413 拒绝
    * 或撑爆数据库字段。除非你在 upload 里自己做了同等处理，否则别关。
    */
-  payloadSanitize?: boolean;
+  payloadSanitize?: boolean | { maxBytes: false };
+  /** Opt in to one sealed context per selected log. Requires a matching receiver. */
+  payloadCodec?: PayloadCodecPluginOptions | false;
+  /** Applied to plaintext only when payloadCodec is installed. */
+  beforeSend?: import('../types').BeforeSendHook;
   /** 是否启用控制台输出 @default true */
   enableConsole?: boolean;
   /** 最低日志级别 @default 'info' */
@@ -102,6 +114,9 @@ function init(options: BrowserLoggerOptions = {}): AemeathLogger {
     platform: detectPlatform(),
   });
 
+  const payloadCodec = readPayloadCodec(options);
+  const deduplication = readDeduplication(options);
+  if (payloadCodec) installPayloadCodec(logger, options, payloadCodec);
   const minLevel = options.level ?? 'info';
   const minOrder = LOG_LEVEL_ORDER[minLevel] ?? 1;
 
@@ -131,13 +146,23 @@ function init(options: BrowserLoggerOptions = {}): AemeathLogger {
   }
 
   // 安全保护
+  if (deduplication) logger.use(new DeduplicationPlugin(deduplication));
   if (options.safeGuard !== false) {
     logger.use(new SafeGuardPlugin());
   }
 
   // 载荷清洗（与 npm 入口 initAemeath 保持一致：默认启用）
-  if (options.payloadSanitize !== false) {
-    logger.use(new PayloadSanitizePlugin());
+  const sanitize = payloadCodec ? undefined : options.payloadSanitize;
+  if (!payloadCodec && sanitize !== false) {
+    // IIFE historically accepted booleans only. Do not activate previously
+    // ignored numeric limits from shared JS configuration objects.
+    let cleanOnly = false;
+    if (sanitize && typeof sanitize === 'object') {
+      try {
+        cleanOnly = Object.getOwnPropertyDescriptor(sanitize, 'maxBytes')?.value === false;
+      } catch { /* unreadable legacy options retain the default limit */ }
+    }
+    logger.use(new PayloadSanitizePlugin(cleanOnly ? { maxBytes: false } : {}));
   }
 
   // 上报
@@ -280,4 +305,6 @@ export {
   classifyHttpUploadResponse,
   OfflinePersistencePlugin,
   SafeGuardPlugin,
+  DeduplicationPlugin,
+  SubmissionPlugin,
 };

@@ -283,16 +283,42 @@ ${checkCompat ? `
     } catch (e) {}
   })();` : ''}
 
+  // The public buffer can contain accessors. Detach it before reading slots
+  // so a nested flush cannot take the same records or clear a new owner's batch.
+  var takingErrors = false;
+  function takeEarlyErrors(keepReload) {
+    var errors = [];
+    if (takingErrors) return errors;
+    takingErrors = true;
+    try {
+      window.__LOGGER_INITIALIZED__ = true;
+      stopCapture(keepReload);
+      if (window.__stopEarlyErrorCapture__ !== stopCapture) return errors;
+      var buffer = window.__EARLY_ERRORS__;
+      if (window.__stopEarlyErrorCapture__ !== stopCapture) return errors;
+      window.__EARLY_ERRORS__ = [];
+      if (!Array.isArray(buffer)) return errors;
+      // Enumerate actual slots, including non-enumerable getters, rather than
+      // iterating an arbitrary sparse length on the page's startup path.
+      var keys = Object.getOwnPropertyNames(buffer);
+      for (var i = 0; i < keys.length; i++) {
+        var key = keys[i];
+        if (String(key >>> 0) !== key || key === '4294967295') continue;
+        try { errors.push(buffer[key]); } catch (ignored) { captureFailed(); }
+      }
+    } catch (ignored) { captureFailed(); }
+    finally { takingErrors = false; }
+    return errors;
+  }
+
   var flushEarlyErrors = function(callback) {
     if (window.__stopEarlyErrorCapture__ !== stopCapture) return;
     if (typeof callback !== 'function') return;
     // A getter can initialize Logger synchronously. Finish the observation
     // before transferring ownership so it is included exactly once.
     if (captureActive) { pendingFlushes.push(callback); return; }
-    window.__LOGGER_INITIALIZED__ = true;
-    stopCapture();
-    var errors = window.__EARLY_ERRORS__.slice();
-    window.__EARLY_ERRORS__ = [];
+    var errors = takeEarlyErrors(false);
+    if (window.__stopEarlyErrorCapture__ !== stopCapture) return;
     try {
       callback(errors);
     } catch (e) {
@@ -410,16 +436,15 @@ function generateFallbackBlock(
     if (__FALLBACK_TIMER__ !== null) clearTimeout(__FALLBACK_TIMER__);
     __FALLBACK_TIMER__ = null;
 
-    if (captureStopped || window.__LOGGER_INITIALIZED__) return;
-    if (window.__EARLY_ERRORS__.length === 0) return;
+    try {
+      if (captureStopped || window.__LOGGER_INITIALIZED__ || !window.__EARLY_ERRORS__.length) return;
+    } catch (ignored) { captureFailed(); return; }
 
-    window.__LOGGER_INITIALIZED__ = true;
-    stopCapture(true);
+    var errors = takeEarlyErrors(true);
+    if (!errors.length || window.__stopEarlyErrorCapture__ !== stopCapture) return;
     try { console.warn('[EarlyErrorCapture] Logger not initialized after ' + FALLBACK_TIMEOUT + 'ms, using fallback endpoint'); } catch (ignored) {}
 
-    var errors = window.__EARLY_ERRORS__.slice();
     var maxLost = errors.length;
-    window.__EARLY_ERRORS__ = [];
 
     try {
       var result;

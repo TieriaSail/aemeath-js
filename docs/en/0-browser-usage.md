@@ -153,4 +153,7 @@ logger.info('User action', { context: { userId: '123', action: 'click' } });
 - [Error Capture](./1-error-capture.md)
 - [Early Error Capture](./2-early-error-capture.md)
 - [Upload Plugin](./4-upload-plugin.md)
+- [Optional deduplication](./13-deduplication.md) targets `2.14.0-beta.0`. Use the matching bundle and pass `deduplication` to the first `AemeathJs.init` call. No extra script is required.
+- For [per-call tickets](./15-submission.md), keep a reference to a new `AemeathJs.SubmissionPlugin()` and register it with `logger.use`. This script reads `beforeSend` only when the whole-report codec is enabled.
+- [Keep cleaning without the size limit](./10-payload-sanitize.md) in `2.14.0-beta.0`. Pass `payloadSanitize: { maxBytes: false }` to the first `AemeathJs.init` call. The standalone script still ignores numeric limits.
 

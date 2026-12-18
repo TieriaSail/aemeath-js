@@ -42,7 +42,7 @@ initAemeath({
         // 本地缓存超过 TTL
         break;
       case 'no-retry':
-        // 服务端明确表示不必重试
+        // 明确不重试，或仅清洗模式无法生成可序列化的日志
         break;
     }
     console.warn('[log dropped]', info.reason, log.logId, info.error);

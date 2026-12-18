@@ -7,6 +7,7 @@
  *
  * 行为见 `src/utils/payloadSanitize.ts`：
  * - Data URL / Blob / ArrayBuffer → 结构化占位符
+ * - maxBytes: false 仅清洗并检查可序列化性，不执行以下体积策略
  * - 单字段超过 `maxBytes` → 整条拒绝（console.error + `payload:rejected` 事件
  *   + 走 UploadPlugin 的 `onDrop` / `upload:drop`，原因 `payload-too-large`）
  * - 整包超过 `maxBytes` → 按字段拆成多条（console.warn + `payload:split` 事件）
@@ -16,18 +17,25 @@
 
 import type { AemeathPlugin, AemeathInterface, AfterLogResult, LogEntry } from '../types';
 import { PluginPriority } from '../types';
+import { FINALIZER, type FinalizerHost } from '../core/finalization';
 import { rejectObservation } from '../core/observation';
 import type { UploadPlugin, UploadDropInfo } from './UploadPlugin';
 import {
   sanitizeLogEntry,
-  normalizeMaxBytes,
+  sanitizeForPipeline,
+  resolveMaxBytes,
   type PayloadSanitizeOptions,
 } from '../utils/payloadSanitize';
 
 /** 同一类问题最多连续提示几次，之后只计数不刷屏 */
 const CONSOLE_WARN_LIMIT = 3;
 
-export interface PayloadSanitizePluginOptions extends PayloadSanitizeOptions {
+/** Logger falls back to the input when afterLog throws. Reporting must never undo a decision. */
+function reportSafely(report: () => void): void {
+  try { report(); } catch { /* host diagnostics are best effort */ }
+}
+
+export interface PayloadSanitizePluginOptions<Limit extends number | false = number> extends PayloadSanitizeOptions<Limit> {
   /** 是否输出调试信息（每条被清洗的日志都会打印） @default false */
   debug?: boolean;
 }
@@ -41,7 +49,7 @@ export interface PayloadSanitizeStats {
   split: number;
   /** 拆分产生的分片总数 */
   splitChunks: number;
-  /** 因单字段超限被拒绝的日志数 */
+  /** 因字段超限或无法清洗为可序列化记录而被拒绝的日志数 */
   rejected: number;
 }
 
@@ -52,9 +60,9 @@ export class PayloadSanitizePlugin implements AemeathPlugin {
   readonly priority: number = PluginPriority.LATEST - 100;
   readonly description = '载荷清洗（Data URL / 二进制占位、超限拆分或拒绝）';
 
-  private readonly maxBytes: number;
+  private readonly maxBytes: number | false;
   private readonly debugEnabled: boolean;
-  private logger: AemeathInterface | null = null;
+  private logger: (AemeathInterface & FinalizerHost) | null = null;
 
   private stats: PayloadSanitizeStats = {
     processed: 0,
@@ -68,10 +76,12 @@ export class PayloadSanitizePlugin implements AemeathPlugin {
   private rejectWarnings = 0;
   private stripNoticeShown = false;
 
-  constructor(options: PayloadSanitizePluginOptions = {}) {
+  constructor(options?: PayloadSanitizePluginOptions<number | false>);
+  constructor(options?: PayloadSanitizePluginOptions);
+  constructor(options: PayloadSanitizePluginOptions<number | false> = {}) {
     // 与 sanitizeLogEntry 用同一套归一化：这里若放行小数或过小的值，
     // 插件报告的 maxBytes 会和实际生效的不是一个数
-    this.maxBytes = normalizeMaxBytes(options.maxBytes);
+    this.maxBytes = resolveMaxBytes(options);
     this.debugEnabled = options.debug ?? false;
   }
 
@@ -83,6 +93,9 @@ export class PayloadSanitizePlugin implements AemeathPlugin {
     this.logger = null;
   }
 
+  /** True only when the legacy byte splitter and size rejection are both off. */
+  isCleanOnly(): boolean { return this.maxBytes === false; }
+
   /** 已处理 / 已清洗 / 已拆分 / 已拒绝的计数 */
   getStats(): PayloadSanitizeStats {
     return { ...this.stats };
@@ -91,36 +104,60 @@ export class PayloadSanitizePlugin implements AemeathPlugin {
   afterLog(entry: LogEntry): AfterLogResult {
     this.stats.processed++;
 
+    const inspection = this.maxBytes === false ? this.logger?.[FINALIZER]?.current : undefined;
     let result;
     try {
-      result = sanitizeLogEntry(entry, { maxBytes: this.maxBytes });
+      const options = { maxBytes: this.maxBytes };
+      result = inspection
+        ? sanitizeForPipeline(entry, options, inspection)
+        : sanitizeLogEntry(entry, options);
     } catch (err) {
-      // 清洗本身出问题时放行原始日志：宁可大一点，也不要因为清洗器的 bug 丢日志
-      // 持久化观测必须拒绝未清洗的快照；普通日志仍保持原有放行行为。
+      // Existing bounded configurations retain their fallback. In clean-only mode
+      // the raw entry could carry arbitrarily large attachments.
+      if (this.maxBytes === false) return this.rejectUnserializable(entry);
       rejectObservation();
-      this.debug('sanitize failed, passing through:', err);
+      reportSafely(() => this.debug('sanitize failed, passing through:', err));
       return undefined;
     }
 
     if (result.strips.length > 0) {
       this.stats.sanitized++;
-      this.noticeStrips(result);
+      reportSafely(() => this.noticeStrips(result));
     }
 
     if (result.status === 'ok') {
       return result.entries[0] === entry ? undefined : result.entries[0];
     }
 
+    // With no size limit the only remaining rejection is a broken envelope.
+    const maxBytes = this.maxBytes;
+    if (maxBytes === false) return this.rejectUnserializable(entry);
+
     if (result.status === 'rejected') {
       this.stats.rejected++;
-      this.reportRejected(entry, result.field, result.fieldBytes, result.bytes, result.budget);
+      reportSafely(() => this.reportRejected(
+        entry, result.field, result.fieldBytes, result.bytes, result.budget, maxBytes,
+      ));
       return false;
     }
 
     this.stats.split++;
     this.stats.splitChunks += result.entries.length;
-    this.reportSplit(entry, result.entries.length, result.bytes);
+    reportSafely(() => this.reportSplit(entry, result.entries.length, result.bytes, maxBytes));
     return result.entries;
+  }
+
+  private rejectUnserializable(entry: LogEntry): false {
+    rejectObservation();
+    this.stats.rejected++;
+    reportSafely(() => {
+      // Avoid publishing the unclean body through onDrop.
+      this.reportDrop({
+        logId: entry.logId, timestamp: entry.timestamp, level: entry.level,
+        message: '[omitted:unserializable]',
+      }, { reason: 'no-retry', error: 'Payload sanitization could not produce a serializable entry' });
+    });
+    return false;
   }
 
   private noticeStrips(result: { strips: Array<{ path: string; kind: string; bytes: number }> }): void {
@@ -131,6 +168,10 @@ export class PayloadSanitizePlugin implements AemeathPlugin {
     if (this.stripNoticeShown) return;
     this.stripNoticeShown = true;
     if (typeof console === 'undefined' || !console.info) return;
+    if (this.maxBytes === false) {
+      console.info('[Aemeath] Replaced an unloggable value. Payload cleaning is active without a size limit.');
+      return;
+    }
     const first = result.strips[0]!;
     console.info(
       `[Aemeath] Replaced an unloggable value at "${first.path}" (${first.kind}) with a short placeholder. `
@@ -140,12 +181,12 @@ export class PayloadSanitizePlugin implements AemeathPlugin {
     );
   }
 
-  private reportSplit(entry: LogEntry, chunks: number, bytes: number): void {
+  private reportSplit(entry: LogEntry, chunks: number, bytes: number, maxBytes: number): void {
     this.logger?.emit('payload:split', {
       splitId: entry.logId,
       chunks,
       bytes,
-      maxBytes: this.maxBytes,
+      maxBytes,
     });
 
     if (typeof console === 'undefined' || !console.warn) return;
@@ -156,7 +197,7 @@ export class PayloadSanitizePlugin implements AemeathPlugin {
         ? ' (Further split warnings are suppressed; see PayloadSanitizePlugin.getStats().)'
         : '';
     console.warn(
-      `[Aemeath] Log "${entry.logId}" is ${bytes} bytes, above the ${this.maxBytes}-byte upload budget. `
+      `[Aemeath] Log "${entry.logId}" is ${bytes} bytes, above the ${maxBytes}-byte upload budget. `
         + `It was split into ${chunks} entries linked by tags.splitId — no content was dropped. `
         + `Reduce the log size or raise \`payloadSanitize.maxBytes\` if your backend allows it.${suffix}`,
     );
@@ -168,13 +209,14 @@ export class PayloadSanitizePlugin implements AemeathPlugin {
     fieldBytes: number,
     bytes: number,
     budget: number,
+    maxBytes: number,
   ): void {
     this.logger?.emit('payload:rejected', {
       logId: entry.logId,
       field,
       fieldBytes,
       bytes,
-      maxBytes: this.maxBytes,
+      maxBytes,
       // 真正生效的上限：扣掉上报字段预留和骨架开销之后剩给单个字段的空间
       budget,
     });
@@ -197,7 +239,7 @@ export class PayloadSanitizePlugin implements AemeathPlugin {
       `[Aemeath] Log "${entry.logId}" was DROPPED: field "${field}" alone is ${fieldBytes} bytes, `
         + `above the ${budget}-byte limit for a single field. A single field cannot be split, so the `
         + 'whole entry is unsendable. Split the data across fields, store it elsewhere and log a '
-        + `reference, or raise \`payloadSanitize.maxBytes\` (currently ${this.maxBytes}; the per-field `
+        + `reference, or raise \`payloadSanitize.maxBytes\` (currently ${maxBytes}; the per-field `
         + 'limit is lower because it excludes the entry envelope and the metadata added at upload time)'
         + `.${suffix}`,
     );

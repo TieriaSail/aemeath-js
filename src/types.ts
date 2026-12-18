@@ -117,12 +117,15 @@ export interface LogContext {
  * 日志条目（简化版，统一结构）
  */
 export interface LogEntry {
+  /** Present on records encoded by the optional whole-payload plugin. */
+  payloadMode?: 'whole-v1' | 'chunked-v1' | 'chunk-v1';
   /**
    * 日志唯一标识（Logger 核心自动生成，同一条日志无论上报多少次 logId 不变）
    *
-   * 唯一的例外是 PayloadSanitizePlugin 的拆分：超限日志会被拆成 N 条，每条拿到
+   * PayloadSanitizePlugin 的字段拆分会产生 N 条日志，每条拿到
    * `${原 logId}-${序号}`，原值保留在 `tags.splitId`。分片刻意用不同的 logId ——
    * 若共用同一个，把 logId 当幂等键的后端会把 N 个分片去重成一个，反而丢数据。
+   * 压缩后分片只在上传回调使用带序号的 ID，原值在 context.$ap.groupId 中。
    */
   logId: string;
   /** 上报请求标识（UploadPlugin 每次尝试都会重新生成，仅用于请求关联与排障，不能用于幂等去重） */
@@ -385,6 +388,34 @@ export interface DeliveryStatus {
   };
 }
 
+export interface DeliveryReceipt {
+  readonly logId: string;
+  readonly ownerLogId: string;
+  readonly state: 'queued' | 'attempt' | 'retry-scheduled' | 'parked' | 'unparked' | 'deferred' | 'cache-expired' | 'delivered' | 'dropped';
+  readonly reason?: string;
+  readonly retryCount?: number;
+}
+
+export interface DeliveryGroup {
+  readonly ownerLogId: string;
+  readonly state: DeliveryReceipt['state'];
+  /** Logical members, including the owner. Transport attempts never increment this. */
+  readonly count: number;
+  readonly mergedCount: number;
+}
+
+export interface DeduplicationDecision {
+  readonly logId: string;
+  readonly ownerLogId?: string;
+  readonly decision: 'shared' | 'conflict' | 'fallback';
+}
+
+export interface DeduplicationStats {
+  readonly shared: number;
+  readonly conflicts: number;
+  readonly fallbacks: number;
+}
+
 /**
  * 内置事件的载荷类型
  *
@@ -392,6 +423,10 @@ export interface DeliveryStatus {
  * 这里刻意用宽松的 `LogEntry` 而不是各插件的内部类型，避免公共接口被实现细节绑死。
  */
 export interface AemeathEventMap {
+  /** Logical notifications for the opt-in custom policy. No body or selector key. */
+  'delivery:receipt': DeliveryReceipt;
+  'delivery:group': DeliveryGroup;
+  'deduplication:decision': DeduplicationDecision;
   /** 每条日志走完 pipeline 后触发（不受 level 过滤） */
   log: LogEntry;
   /** 日志生命周期终止（明确拒收 / 容量淘汰 / 缓存过期 / 载荷超限 …） */
@@ -476,6 +511,8 @@ export interface AemeathEventMap {
     backend: 'indexeddb' | 'localstorage';
   };
   'delivery:persistence-unavailable': { reason: string };
+  /** Terminal failure without user content. */
+  'payload:codec-error': { stage: 'configuration' | 'pipeline' | 'encoding'; logId?: string };
   /** 一条超限日志被拆成多条 */
   'payload:split': { splitId: string; chunks: number; bytes: number; maxBytes: number };
   /** 单字段超限，整条日志被拒收 */

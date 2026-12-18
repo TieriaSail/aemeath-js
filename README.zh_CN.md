@@ -114,7 +114,14 @@ logger.updateContext('userId', '67890');
 | `NetworkPlugin` | ✅ 默认启用 | `network: { enabled: false }` |
 | `UploadPlugin` | 传入 `upload` 时启用 | 不传 `upload` 即可 |
 | `OfflinePersistencePlugin` | 传入 `upload` 时启用 | `offlinePersistence: false` |
+| `PayloadSanitizePlugin` | 默认清洗附件并按 60,000 字节限制处理 | `payloadSanitize: false` 关闭全部清洗 |
+| `BeforeSendPlugin` | 默认安装，仅在提供 `beforeSend` 时执行用户逻辑 | 省略回调 |
 | `EarlyErrorCapturePlugin` | 配置了构建插件时自动启用 | — |
+
+**升级无需安装新插件。** 默认不安装去重策略插件和[整包编码插件](./docs/zh/14-payload-codec.md)，不引入 gzip。 不传 `deduplication` 会沿用按内容合并的规则。同名埋点需要逐条统计时，首次初始化可选用
+`deduplication: { strategy: 'logId', levels: ['track'] }`。详见[安装与选型建议](./docs/zh/13-deduplication.md)（目标版本 `2.14.0-beta.0`）。
+同一份数据重复提交且只需一次成功时，可选用 [`custom` 与逐条回执](./docs/zh/13-deduplication.md#多次调用可以共用一次上传时)。
+需要区分一次调用的过滤、内存入队、落盘和送达时，显式安装 [SubmissionPlugin](./docs/zh/15-submission.md)。只看每组总数时监听 `delivery:group` 即可。
 
 > 💡 **需要更多能力？** 你可以随时通过 `.use()` 追加插件。重复调用 `.use()` 是安全的——已安装的插件不会被重复添加。
 
@@ -138,18 +145,22 @@ logger.updateContext('userId', '67890');
 
 ## 插件
 
-所有插件均为可选。只导入你需要的 — 未使用的插件会被 tree-shaking 移除。
+手动组装时，可通过 `new AemeathLogger()` 和 `.use()` 按需导入插件，方便构建工具移除未使用的代码。
+`initAemeath()` 引用了可通过配置安装的插件，即使运行时未启用，构建产物也可能包含相关代码。
 
 | 插件 | 说明 | 体积 |
 |------|------|------|
 | `ErrorCapturePlugin` | 自动捕获全局错误、未处理的 Promise 拒绝、资源加载失败 | ~3KB |
 | `EarlyErrorCapturePlugin` | 捕获 React/Vue 挂载前的错误（需配合构建插件） | ~3KB |
 | `UploadPlugin` | 带优先级队列、重试和本地缓存的日志上报 | ~5KB |
+| `DeduplicationPlugin` | 可选，按级别独立投递或共享相同数据的上传（[安装建议](./docs/zh/13-deduplication.md)） | — |
+| `SubmissionPlugin` | 可选，观察单次提交及后续结果，需要上传插件 | — |
 | `PerformancePlugin` | 🌐🧪 Web Vitals 性能监控 — **仅浏览器可用**（[了解更多](./docs/zh/6-performance-monitoring.md)） | ~4KB |
 | `NetworkPlugin` | 监控 fetch/XHR 请求（错误、慢请求） | ~3KB |
 | `SafeGuardPlugin` | 频率限制、递归保护、错误预算 | ~3KB |
 | `BeforeSendPlugin` | 🛡️ 全链路最终拦截，用于隐私脱敏 / 过滤（[文档](./docs/zh/9-before-send.md)） | <1KB |
-| `PayloadSanitizePlugin` | 🧼 **默认启用** — Data URL / Blob 占位、超大日志拆分（[文档](./docs/zh/10-payload-sanitize.md)） | ~2KB |
+| `PayloadSanitizePlugin` | 🧼 **默认启用**，清洗附件、拆分超大日志。可[仅关闭大小限制](./docs/zh/10-payload-sanitize.md) | ~2KB |
+| `PayloadCodecPlugin` | 可选，默认不安装。接收端支持后再启用[整包压缩](./docs/zh/14-payload-codec.md) | — |
 | `CrashDetectionPlugin` | 显式 Worker 恢复前页疑似意外终止（[文档](./docs/zh/12-crash-detection.md)），仅可选子入口 | 独立 Worker |
 | `OfflinePersistencePlugin` | 📴 断网期间落盘（IndexedDB），联网后自动补传（[文档](./docs/zh/11-offline-persistence.md)） | ~4KB |
 
@@ -412,6 +423,9 @@ logger.use(new MyPlugin());
 | **[`beforeSend` 钩子](./docs/zh/9-before-send.md)** | 🛡️ 全链路最终拦截，用于隐私脱敏 / 过滤 |
 | **[载荷清洗](./docs/zh/10-payload-sanitize.md)** | 🧼 Data URL / Blob 占位、超大日志拆分 |
 | **[断网续传](./docs/zh/11-offline-persistence.md)** | 📴 离线落盘，联网自动补传 |
+| **[去重策略](./docs/zh/13-deduplication.md)** | 同名采样事件的选型、安装与验证 |
+| **[整包压缩](./docs/zh/14-payload-codec.md)** | 插件安装、[压缩后分片与重组](./docs/zh/14-payload-codec.md#压缩后按字节分片)、独立解码与回退 |
+| **[提交回执](./docs/zh/15-submission.md)** | 每次调用的状态、观察期限、重试与组内计数 |
 | **[浏览器直接使用](./docs/zh/0-browser-usage.md)** | Script 标签引入（无需构建工具） |
 
 > 📖 English docs: [README](./README.md) | [Quick Start](./QUICK_START.md) | [Module Docs](./docs/en/)

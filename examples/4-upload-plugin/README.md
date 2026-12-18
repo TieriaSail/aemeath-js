@@ -2,6 +2,9 @@
 
 Upload logs to your backend with priority queue, retry, and local cache.
 
+Upgrades keep content merging. For independent same-title report parts, see the
+[opt-in policy guide](../../docs/en/13-deduplication.md) and [runnable comparison](../12-deduplication/).
+
 ## Core Features
 
 1. **Upload Callback (Returns UploadResult)**: You control how logs are uploaded and retry behavior ⭐ NEW

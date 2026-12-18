@@ -1,6 +1,8 @@
 # 载荷清洗（PayloadSanitize）
 
-> v2.5.0+ · **默认启用** · 让每条日志都能安全落进接口、数据库和本地存储
+> 可选的[整包压缩插件](./14-payload-codec.md)在所有普通 `afterLog` 和明文脱敏之后、监听器及落盘之前执行。显式启用后，脱敏抛错、返回异步或非法结果时会阻止传递。未启用时保留原有回退行为。
+
+> v2.5.0+ · **默认启用** · 清洗附件并限制单条日志体积。仅关闭大小限制的选项目标版本为 `2.14.0-beta.0`。
 
 ---
 
@@ -138,7 +140,44 @@ initAemeath({ upload, payloadSanitize: false });
 
 | 配置项    | 类型     | 默认值  | 说明                        |
 | --------- | -------- | ------- | --------------------------- |
-| `maxBytes`| `number` | `60000` | 单条上报体的最大 UTF-8 字节数 |
+| `maxBytes` | `number` 或 `false` | `60000` | UTF-8 字节上限。传 `false` 则保留清洗并取消大小限制 |
+
+### 仅关闭大小限制
+
+**沿用受支持的配置无需改动。** `2.14.0-beta.0` 新增 `maxBytes: false`，随现有清洗插件提供，无需另装依赖。
+普通监控建议保留默认值。如果服务端必须按整份报告接收，先确认网关、接口、存储和离线队列能容纳实际请求，再选择仅清洗模式。
+
+TypeScript 直接传入 `{ maxBytes: false }` 即可。显式标注新模式时使用 `PayloadSanitizeOptions<false>`、`PayloadSanitizePluginOptions<false>` 或 `AemeathInitOptions<false>`。需要兼容两种模式的封装可用 `<number | false>`。省略类型参数时，原有代码仍按数值读取上限。
+
+旧版 JavaScript 若曾向 `maxBytes` 传入不受支持的布尔值 `false`，原先会回退到默认上限。本版会按明确关闭上限处理。若要保留默认限制，请省略该字段。
+
+| 首次初始化配置 | 附件、循环引用等清洗 | 按体积拆分或拒收 |
+|---|---|---|
+| 省略、`true` 或 `{}` | 保留 | 默认上限 60,000 B，预留 256 B 后比较 59,744 B |
+| `{ maxBytes: 30000 }` | 保留 | 自定义数值上限 |
+| `{ maxBytes: false }` | 保留 | 关闭 |
+| `payloadSanitize: false` | 关闭整个插件 | 关闭 |
+
+将选项放在现有的首次 `initAemeath` 调用中，并保留原有上传和脱敏配置。请在 `getAemeath()` 自动创建默认实例前配置。
+再次初始化不会覆盖已安装插件的策略。手动装配时用 `new PayloadSanitizePlugin({ maxBytes: false })` 即可。
+
+```ts
+import { initAemeath, type AemeathInitOptions } from 'aemeath-js';
+
+export function initWholeReports(options: AemeathInitOptions) {
+  return initAemeath({ ...options, payloadSanitize: { maxBytes: false } });
+}
+```
+
+- 整个 logger 的所有级别共用这项策略。清洗后的单条日志保留原 `logId`，不新增分片标签。多条同名调用的合并由[去重策略](./13-deduplication.md)独立控制。
+- 长 Data URL、二进制和循环引用仍会被替换。深度限制 12 和遍历预算 50,000 仍生效，默认会将无法继续遍历的子树替换为占位符。显式启用整包编码后，选中级别会在这种情况下拒绝整条日志并报告失败。`sanitizeLogEntry(entry, { maxBytes: false })` 仍会检查序列化并返回清洗后 JSON 的实际 UTF-8 字节数。
+- 不会因为体积触发 `payload:split`、`payload:rejected` 或 `payload-too-large`。清洗失败且无法安全生成记录时，插件拒收并通过 `upload:drop` 报告 `no-retry`，已配置上传时也会通知 `onDrop`。诊断使用占位消息，不携带原正文。
+- 自定义插件请返回普通的 `LogEntry`。仅清洗模式下，如果整条日志无法读取或带有可执行的顶层 `toJSON`，SDK 会用上述方式拒收，防止序列化时重新写入已清理的内容。嵌套字段的 `toJSON` 仍可使用，其结果会被清洗。
+- `beforeSend` 仍可过滤和脱敏。该选项不提供压缩，也不提高队列和存储配额。请按包含外层包装及上传元数据的完整请求实测，并监控 HTTP 413、积压和存储丢弃。
+- npm 与小程序支持数值上限和 `false`。[浏览器直引](./0-browser-usage.md)的 `AemeathJs.init` 支持布尔值及 `{ maxBytes: false }`，继续忽略旧版未支持的数值上限。
+
+旧版 npm 用户若已用 `Number.MAX_SAFE_INTEGER` 临时放宽限制，可在升级后改用明确的 `false`。
+`0`、`Infinity`、小于 1024 的数值和字符串 `'false'` 均回退到默认上限。需要恢复默认时，在下一次启动移除该选项。已入队或缓存的记录不会重新拆分。
 
 ### 默认值为什么是 60000
 
@@ -148,9 +187,9 @@ initAemeath({ upload, payloadSanitize: false });
 注意口径是**整条上报体序列化后的 UTF-8 字节数**，不是字符数：一个汉字 3 字节，
 一个 emoji 4 字节。60000 字节约等于 20000 个汉字或 60000 个 ASCII 字符。
 
-如果你的后端用的是 `MEDIUMTEXT`（16MB）或 MongoDB，可以放心调高。
+即使数据库允许更大字段，也要先验证网关、上传回调和客户端存储的实际限制。
 
-### 关闭意味着什么
+### 关闭整个插件
 
 ```
 [Aemeath] `payloadSanitize` is disabled. Data URLs, Blobs and oversized text will be
@@ -214,8 +253,7 @@ console.log(plugin.getStats());
 
 这是拆分的固有代价 —— 字节总得送到后端 —— 但它只发生在真的超出 `maxBytes` 的日志上。
 如果你观察到持续拆分，该改的是上游：别再往日志里塞大载荷，或者在存储扛得住的前提下
-调大 `maxBytes`。两条内容相同、且都会被拆分的日志仍然会按整组去重，
-所以重复报错不会被成倍放大。
+调大 `maxBytes`。默认内容策略可能按整组合并相同分片。需要逐份投递时，请同时核对[去重策略](./13-deduplication.md)。
 
 ---
 

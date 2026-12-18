@@ -1,4 +1,4 @@
-import { getSdkSplitId } from '../utils/splitIdentity';
+import { hasCompleteSplits } from '../utils/splitIdentity';
 import type { AemeathPlugin, LogEntry, LogLevel, LogOptions } from '../types';
 
 /** Internal optional capability. No ordinary log/listener semantics are changed. */
@@ -53,13 +53,7 @@ export function capturePreparation(prepare: () => LogEntry[] | void): Observatio
     if (scope.failed) return { state: 'rejected' };
     if (snapshot.some(entry => !entry || typeof entry.logId !== 'string' || !entry.logId || !['debug', 'info', 'track', 'warn', 'error'].includes(entry.level) || typeof entry.message !== 'string' || !Number.isFinite(entry.timestamp))) return { state: 'rejected' };
     if (new Set(snapshot.map(entry => entry.logId)).size !== snapshot.length) return { state: 'rejected' };
-    const groups = new Map<string, LogEntry[]>();
-    for (const entry of snapshot) { const id = getSdkSplitId(entry); if (id !== undefined) groups.set(id, [...(groups.get(id) ?? []), entry]); }
-    for (const group of groups.values()) {
-      const total = Number(group[0]!.tags?.splitTotal);
-      const indices = group.map(entry => Number(entry.tags?.splitIndex));
-      if (total !== group.length || !Number.isSafeInteger(total) || new Set(indices).size !== total || group.some(entry => Number(entry.tags?.splitTotal) !== total) || indices.some(index => !Number.isSafeInteger(index) || index < 1 || index > total)) return { state: 'rejected' };
-    }
+    if (!hasCompleteSplits(snapshot)) return { state: 'rejected' };
     return { state: 'prepared', entries: snapshot };
   } catch { return { state: 'rejected' }; }
   finally { state.active = previous; }

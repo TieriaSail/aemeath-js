@@ -157,3 +157,33 @@ it.each(['reload', 'handoff', 'dispose'] as const)('preserves chunk fallback whi
   for (const callback of timers.values()) callback();
   expect(reload).toHaveBeenCalledTimes(mode === 'reload' ? 1 : 0);
 });
+
+it.each(['handoff', 'fallback'] as const)('isolates unreadable slots during %s', async mode => {
+  inject(); capture('broken'); capture('valid');
+  Object.defineProperty(win.__EARLY_ERRORS__, 0, { get() { throw Error('unreadable'); } });
+  const batches: { message: string }[][] = [];
+  if (mode === 'handoff') win.__flushEarlyErrors__((batch: { message: string }[]) => batches.push(batch));
+  await vi.advanceTimersByTimeAsync(250);
+  expect(win.__LOGGER_INITIALIZED__).toBe(true);
+  expect(win.__EARLY_ERRORS__).toHaveLength(0);
+  expect(requests).toHaveLength(mode === 'fallback' ? 1 : 0);
+  if (mode === 'fallback') batches.push(JSON.parse(requests[0].body!).errors);
+  expect(batches.map(batch => batch.map(item => item.message))).toEqual([['valid']]);
+});
+
+it('detaches the buffer before a slot getter can request a second handoff', () => {
+  inject(); capture('once');
+  const buffer = win.__EARLY_ERRORS__;
+  const item = buffer[0];
+  const nested = vi.fn(), outer = vi.fn();
+  let reads = 0;
+  Object.defineProperty(buffer, 0, { get() {
+    if (++reads === 1) win.__flushEarlyErrors__(nested);
+    return item;
+  } });
+  win.__flushEarlyErrors__(outer);
+  expect(reads).toBe(1);
+  expect(nested).toHaveBeenCalledWith([]);
+  expect(outer).toHaveBeenCalledWith([item]);
+  expect(win.__EARLY_ERRORS__).toHaveLength(0);
+});

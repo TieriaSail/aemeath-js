@@ -9,6 +9,7 @@
  *
  * 1. Data URL、Blob / File、ArrayBuffer / TypedArray → 结构化占位符。
  *    这类内容在日志里没有排障价值，且是撑爆存储的主要来源。
+ *    仅显式 maxBytes: false 时，清洗与可序列化检查后跳过以下两步。
  * 2. 清洗后若**单个字段**仍超过 `maxBytes` → 整条拒绝。
  *    我们不做字段内切片：切开的半截 JSON 既难还原也难阅读，而且会纵容
  *    "单字段塞巨量文本" 这种本就该在业务侧解决的用法。
@@ -62,13 +63,13 @@ const UPLOAD_DECORATION_RESERVE = 256;
 /** `strips` 诊断列表的记录上限，防止病态日志把它撑爆 */
 const STRIP_RECORD_LIMIT = 50;
 
-export interface PayloadSanitizeOptions {
+export interface PayloadSanitizeOptions<Limit extends number | false = number> {
   /**
-   * 完整上报体的最大 UTF-8 字节数
+   * 完整上报体的最大 UTF-8 字节数。false 只停用体积限制，保留清洗与序列化检查。
    *
    * @default 60000
    */
-  maxBytes?: number;
+  maxBytes?: Limit;
 }
 
 export type StripKind =
@@ -110,7 +111,7 @@ export type PayloadSanitizeResult =
       /** 该字段自身的字节数 */
       fieldBytes: number;
       /**
-       * 该字段实际被拿来比较的上限
+       * 该字段实际被拿来比较的上限。关闭体积检查但日志仍无法序列化时为 0。
        *
        * 不等于用户配置的 `maxBytes`：要扣掉上报时追加字段的预留，
        * 再扣掉这条日志自身骨架的开销。报错信息必须用这个值，
@@ -256,10 +257,23 @@ export function normalizeMaxBytes(value: unknown): number {
   return floored >= MIN_MAX_BYTES ? floored : DEFAULT_MAX_BYTES;
 }
 
+/** Only an explicit setting may remove the size limit. Preserve legacy numeric normalization. */
+export function resolveMaxBytes(options: PayloadSanitizeOptions<number | false>): number | false {
+  try {
+    const value = options.maxBytes;
+    if (value === false && Object.prototype.hasOwnProperty.call(options, 'maxBytes')) return false;
+    return normalizeMaxBytes(value);
+  } catch {
+    // A proxy may expose the value but reject the own-property check.
+    return DEFAULT_MAX_BYTES;
+  }
+}
+
 // ==================== 深度清洗 ====================
 
 interface WalkState {
   strips: PayloadStrip[];
+  inspection?: TraversalInspection;
   /** 剩余可访问节点数，见 WALK_NODE_BUDGET */
   budget: number;
 }
@@ -296,23 +310,25 @@ function safeRead(source: Record<string, unknown>, key: string): { ok: boolean; 
 function isStableDataProperty(source: object, key: string, value: unknown): boolean {
   try {
     let owner: object | null = source;
-    while (owner) {
+    // A proxy can report itself (or a fresh proxy) as its prototype indefinitely.
+    for (let depth = 0; owner && depth < 32; depth++) {
       const descriptor = Object.getOwnPropertyDescriptor(owner, key);
       if (descriptor) return 'value' in descriptor && Object.is(descriptor.value, value);
       owner = Object.getPrototypeOf(owner);
     }
-    return value === undefined;
+    return owner === null && value === undefined;
   } catch {
     // A descriptor/prototype trap must not bypass the already-read snapshot.
     return false;
   }
 }
 
-function safeKeys(source: object): string[] {
+/** An unreadable object must not be mistaken for an inspected empty object. */
+function safeKeys(source: object): string[] | undefined {
   try {
     return Object.keys(source);
   } catch {
-    return [];
+    return undefined;
   }
 }
 
@@ -323,6 +339,10 @@ function safeKeys(source: object): string[] {
  * 日志能让它涨到失控，所以只留前若干条 —— 定位问题看几条就够了。
  */
 function recordStrip(state: WalkState, strip: PayloadStrip): void {
+  // A full diagnostics sample must not hide a later traversal limit.
+  if (state.inspection && (strip.kind === 'depth' || strip.kind === 'budget')) {
+    state.inspection.truncated = true;
+  }
   if (state.strips.length >= STRIP_RECORD_LIMIT) return;
   state.strips.push(strip);
 }
@@ -461,7 +481,12 @@ function sanitizeValue(
     const source = value as Record<string, unknown>;
     let changed = snapshotRequired;
     const next: Record<string, unknown> = {};
-    for (const key of safeKeys(source)) {
+    const keys = safeKeys(source);
+    if (!keys) {
+      recordStrip(state, { path, kind: 'unserializable', bytes: 0 });
+      return placeholder(['unserializable']);
+    }
+    for (const key of keys) {
       const childPath = path ? `${path}.${key}` : key;
       // Cache toJSON too: it may be an enumerable accessor already read above.
       const read = key === 'toJSON' && ownToJSON ? { ok: true, value: ownToJSON.value } : safeRead(source, key);
@@ -537,7 +562,7 @@ const REDISTRIBUTED_FIELDS = new Set(['message', 'error', 'tags', 'context']);
 function buildSkeleton(entry: LogEntry): LogEntry {
   const skeleton = { message: entry.message } as LogEntry;
   const source = entry as unknown as Record<string, unknown>;
-  for (const key of safeKeys(entry)) {
+  for (const key of safeKeys(entry) ?? []) {
     if (REDISTRIBUTED_FIELDS.has(key)) continue;
     const read = safeRead(source, key);
     if (!read.ok || read.value === undefined) continue;
@@ -551,7 +576,7 @@ function largestField(entry: LogEntry): string | undefined {
   let name: string | undefined;
   let max = 0;
   const source = entry as unknown as Record<string, unknown>;
-  for (const key of safeKeys(entry)) {
+  for (const key of safeKeys(entry) ?? []) {
     const read = safeRead(source, key);
     if (!read.ok) continue;
     const bytes = jsonBytes(read.value);
@@ -797,6 +822,18 @@ function neutralizeUnserializable(entry: LogEntry, state: WalkState): LogEntry {
   return next;
 }
 
+function rejectEnvelope(state: WalkState, maxBytes: number | false): PayloadSanitizeResult {
+  return {
+    status: 'rejected',
+    entries: [],
+    strips: state.strips,
+    bytes: 0,
+    field: '(entry)',
+    fieldBytes: 0,
+    budget: maxBytes === false ? 0 : maxBytes,
+  };
+}
+
 // ==================== 入口 ====================
 
 /**
@@ -805,11 +842,25 @@ function neutralizeUnserializable(entry: LogEntry, state: WalkState): LogEntry {
  * @returns
  * - `ok`：一条（可能已替换掉 Data URL / 二进制）
  * - `split`：多条分片，全部需要上报
- * - `rejected`：单字段超限，整条不可上报
+ * - `rejected`：单字段超限或清洗后仍无法序列化，整条不可上报
  */
+export function sanitizeLogEntry(entry: LogEntry, options?: PayloadSanitizeOptions<number | false>): PayloadSanitizeResult;
+export function sanitizeLogEntry(entry: LogEntry, options?: PayloadSanitizeOptions): PayloadSanitizeResult;
 export function sanitizeLogEntry(
   entry: LogEntry,
-  options: PayloadSanitizeOptions = {},
+  options: PayloadSanitizeOptions<number | false> = {},
+): PayloadSanitizeResult {
+  return sanitizeForPipeline(entry, options);
+}
+
+/** @internal Per-call metadata stays off both the public result and the wire. */
+interface TraversalInspection { truncated?: boolean }
+
+/** @internal */
+export function sanitizeForPipeline(
+  entry: LogEntry,
+  options: PayloadSanitizeOptions<number | false>,
+  inspection?: TraversalInspection,
 ): PayloadSanitizeResult {
   // 留出上报时追加字段的余量。
   //
@@ -818,20 +869,31 @@ export function sanitizeLogEntry(
   // 还会加 offlineReplay。这些都发生在清洗判定"已经在预算内"之后，
   // 于是线上实际字节数稳定超出用户声明的上限约 110 字节。
   // 用户拿 maxBytes 对齐的是数据库列宽这类硬约束，超一点就是写入失败。
-  const declaredMaxBytes = normalizeMaxBytes(options.maxBytes);
+  const declaredMaxBytes = resolveMaxBytes(options);
   // 预算很小时按比例收，避免固定 256 把小预算吃掉一大截
-  const reserve = Math.min(UPLOAD_DECORATION_RESERVE, Math.floor(declaredMaxBytes / 8));
-  const maxBytes = declaredMaxBytes - reserve;
+  const maxBytes = declaredMaxBytes === false
+    ? false
+    : declaredMaxBytes - Math.min(UPLOAD_DECORATION_RESERVE, Math.floor(declaredMaxBytes / 8));
 
-  const state: WalkState = { strips: [], budget: WALK_NODE_BUDGET };
+  const state: WalkState = { strips: [], budget: WALK_NODE_BUDGET, inspection };
   const seen = new Set<object>();
 
   // Capture top-level accessors once as well. Spread/conditional field reads
   // would otherwise re-enter them before the nested sanitizer even runs.
   const fields: Record<string, unknown> = {};
-  let changed = false;
-  for (const key of safeKeys(entry)) {
-    const read = safeRead(entry as unknown as Record<string, unknown>, key);
+  const source = entry as unknown as Record<string, unknown>;
+  // A whole-entry serializer can replace the sanitized envelope again at upload
+  // time, even after beforeSend has redacted it. Nested serializers are handled
+  // separately by sanitizeValue. Keep the legacy bounded contract unchanged.
+  const serializer = maxBytes === false ? safeRead(source, 'toJSON') : undefined;
+  if (serializer && (!serializer.ok || typeof serializer.value === 'function')) {
+    return rejectEnvelope(state, maxBytes);
+  }
+  let changed = !!serializer && !isStableDataProperty(entry, 'toJSON', serializer.value);
+  const keys = safeKeys(entry);
+  if (!keys && maxBytes === false) return rejectEnvelope(state, maxBytes);
+  for (const key of keys ?? []) {
+    const read = key === 'toJSON' && serializer ? serializer : safeRead(source, key);
     setSafe(fields, key, read.ok ? read.value : placeholder(['unserializable']));
     if (!read.ok) recordStrip(state, { path: key, kind: 'unserializable', bytes: 0 });
     if (!read.ok || !isStableDataProperty(entry, key, read.value)) changed = true;
@@ -868,19 +930,12 @@ export function sanitizeLogEntry(
     totalBytes = jsonBytes(sanitized);
     if (!Number.isFinite(totalBytes)) {
       // 连骨架都序列化不了，只能放弃
-      return {
-        status: 'rejected',
-        entries: [],
-        strips: state.strips,
-        bytes: 0,
-        field: '(entry)',
-        fieldBytes: 0,
-        budget: maxBytes,
-      };
+      return rejectEnvelope(state, maxBytes);
     }
   }
 
-  if (totalBytes <= maxBytes) {
+  // Keep the public byte count and serialization repair even without a size limit.
+  if (maxBytes === false || totalBytes <= maxBytes) {
     return { status: 'ok', entries: [sanitized], strips: state.strips, bytes: totalBytes };
   }
 

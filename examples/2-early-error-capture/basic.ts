@@ -1,33 +1,26 @@
 /**
- * 模块3：早期错误捕获 - 基础示例
- *
- * 在 React/Vue 挂载前就开始捕获错误
+ * 手动组装。先在 HTML 中注入早期脚本，再在入口模块配置处理链。
+ * 与 with-build-plugin.ts 中的单例用法二选一。
  */
+import {
+  AemeathLogger, EarlyErrorCapturePlugin, PayloadSanitizePlugin,
+  UploadPlugin, classifyHttpUploadResponse,
+} from 'aemeath-js';
 
-import { AemeathLogger, EarlyErrorCapturePlugin } from 'aemeath-js';
-
-// 创建 logger
 const logger = new AemeathLogger();
+logger.use(new PayloadSanitizePlugin());
+logger.use(new UploadPlugin({
+  onUpload: async log => {
+    const response = await fetch('/api/logs', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(log),
+    });
+    return classifyHttpUploadResponse(response.status, response.headers.get('Retry-After'));
+  },
+}));
 
-// 添加早期错误捕获插件
-logger.use(
-  new EarlyErrorCapturePlugin({
-    enabled: true,
-  }),
-);
-
-// ✅ 现在会捕获：
-// 1. 浏览器兼容性错误
-// 2. 资源加载失败（CSS、JS、图片等）
-// 3. Chunk 加载失败
-// 4. 在 window.__EARLY_ERRORS__ 中缓存的早期错误
-
-// 早期错误会自动被提取并上报
-console.log('✅ Early error capture plugin is ready!');
-
-// 检查是否有早期错误
-if (window.__EARLY_ERRORS__ && window.__EARLY_ERRORS__.length > 0) {
-  console.log(`📊 Captured ${window.__EARLY_ERRORS__.length} early errors`);
-}
+// 安装时立即消费缓存。过滤、离线持久化等可选插件也应在此之前装好。
+logger.use(new EarlyErrorCapturePlugin());
 
 export default logger;

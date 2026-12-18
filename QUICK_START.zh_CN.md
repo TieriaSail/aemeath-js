@@ -153,11 +153,41 @@ logger.updateContext('userId', '67890');
 | **ErrorCapturePlugin** | 捕获全局错误 | ~3KB | 推荐 |
 | **EarlyErrorCapturePlugin** | React/Vue 挂载前的错误 | +3KB | 可选 |
 | **UploadPlugin** | 发送到服务器 | +5KB | 可选 |
+| **DeduplicationPlugin** | 同名业务日志逐条投递（[安装建议](./docs/zh/13-deduplication.md)） | — | 可选，默认不安装 |
+| **SubmissionPlugin** | [单次回执、持久化和送达](./docs/zh/15-submission.md) | — | 可选，已配置上传时按需安装 |
 | **SourceMap Parser** | 解析混淆堆栈 | +6KB | 可选 |
 | **PerformancePlugin** | 🌐🧪 Web Vitals 监控 — **仅浏览器可用**，实验性（[了解更多](./docs/zh/6-performance-monitoring.md)） | +4KB | 可选 |
 | **SafeGuardPlugin** | 防止 Logger 崩溃 | +3KB | 生产推荐 |
 | **PayloadSanitizePlugin** | Data URL / 超大日志处理（[文档](./docs/zh/10-payload-sanitize.md)） | +2KB | **默认启用** |
+| **PayloadCodecPlugin** | [整包压缩与解码](./docs/zh/14-payload-codec.md) | — | 可选，默认不安装 |
 | **OfflinePersistencePlugin** | 断网落盘、联网补传（[文档](./docs/zh/11-offline-persistence.md)） | +4KB | 可选 |
+
+### 如何保留附件清洗并整条投递？
+
+通常保留默认上限。确认网关和存储能接收整包后，可在首次初始化时设置
+[`payloadSanitize: { maxBytes: false }`](./docs/zh/10-payload-sanitize.md)（目标版本 `2.10.0-beta.0`）。
+它对全部级别生效，无需另装插件。`payloadSanitize: false` 会把附件清洗也关闭。
+
+接收端支持 `whole-v1` 后，才考虑[启用整包压缩](./docs/zh/14-payload-codec.md)。无需另装 npm 包。若同名报告必须逐条送达，请同时按级别配置 `logId`。
+
+### 需要额外安装去重插件吗？
+
+一般监控或原样升级可以跳过。目标版本 `2.9.0-beta.0` 随 SDK 提供插件，无需另装 npm 包。
+如果每次 `track` 都要独立投递，在**首次** `initAemeath` 时传入策略，保留已有的上传、脱敏等设置。
+
+```ts
+import { initAemeath, type AemeathInitOptions } from 'aemeath-js';
+
+export function initBusinessLogs(options: AemeathInitOptions) {
+  return initAemeath({
+    ...options,
+    deduplication: { strategy: 'logId', levels: ['track'] },
+  });
+}
+```
+
+只有 `info` 也用于独立报告时才把它加入列表。选中的级别会跳过同名合并，流量可能上升。
+省略 `levels` 会选中所有级别，包括错误日志。详见[手动安装、验证与回退](./docs/zh/13-deduplication.md)。
 
 **按需加载示例：**
 

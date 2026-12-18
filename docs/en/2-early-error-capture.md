@@ -77,7 +77,11 @@ If using `file` mode, manually add to your HTML:
 
 #### Singleton Pattern (Recommended)
 
-`initAemeath()` automatically registers `EarlyErrorCapturePlugin` when build-time early errors are detected:
+**Pass `upload` on the first call to `initAemeath`.** Existing setups that do this need no changes. When it detects the early script, the SDK installs `EarlyErrorCapturePlugin` once the configured plugins and singleton are ready. Handoff stops the early listeners and fallback timer even on an empty buffer or excluded route. Excluded records are discarded.
+
+Early errors now go through the configured sanitization, `beforeSend`, deduplication and upload pipeline. After upgrading, you may see startup errors that previously went unreported. Hooks can run synchronously before initialization returns. Inside a hook, use `getAemeath()` to access the instance while the return value is still unassigned.
+
+Calling `getAemeath()` first creates a fallback logger without an uploader. Adding an uploader later will not replay early records it already consumed.
 
 ```typescript
 import { initAemeath, getAemeath, classifyHttpUploadResponse } from 'aemeath-js';
@@ -105,18 +109,20 @@ const logger = getAemeath();
 
 #### Manual Assembly
 
+**Install the early plugin last.** It consumes the buffer during installation. Register sanitization, filtering, upload and offline plugins first as needed. Plugin priority controls log processing order and cannot replay earlier records.
+
 ```typescript
 import {
   AemeathLogger,
   EarlyErrorCapturePlugin,
+  PayloadSanitizePlugin,
   UploadPlugin,
   classifyHttpUploadResponse,
 } from 'aemeath-js';
 
 const logger = new AemeathLogger();
 
-logger.use(new EarlyErrorCapturePlugin());
-
+logger.use(new PayloadSanitizePlugin());
 logger.use(
   new UploadPlugin({
     onUpload: async (log) => {
@@ -136,6 +142,8 @@ logger.use(
     },
   }),
 );
+
+logger.use(new EarlyErrorCapturePlugin());
 ```
 
 ✅ Now captures:
@@ -289,12 +297,14 @@ export default defineConfig({
 
 ## 💡 Features
 
+Set these options on the build plugin. Rebuild the HTML or replace your standalone script to isolate unreadable buffer entries. Existing scripts can still transfer ordinary records to the updated SDK.
+
 ### Auto Refresh on Chunk Error
 
 Auto refresh page when chunk loading fails (once only), prevents white screen.
 
 ```typescript
-new EarlyErrorCapturePlugin({
+ameathEarlyErrorPlugin({
   autoRefreshOnChunkError: true, // Enabled by default
 });
 ```
@@ -304,7 +314,7 @@ new EarlyErrorCapturePlugin({
 Auto detect if browser supports Promise, fetch, Array.includes, etc.
 
 ```typescript
-new EarlyErrorCapturePlugin({
+ameathEarlyErrorPlugin({
   checkCompatibility: true, // Enabled by default
 });
 ```
@@ -312,6 +322,8 @@ new EarlyErrorCapturePlugin({
 ### Fallback Upload
 
 If worried about AemeathLogger initialization failure (e.g. JS bundle fails to load), configure a fallback endpoint. After timeout, the script will independently send errors to the specified URL.
+
+Fallback sends independently of runtime filtering, redaction and retries. Review its data and receiver format separately.
 
 #### Basic Usage
 
@@ -329,25 +341,11 @@ ameathEarlyErrorPlugin({
 ```typescript
 ameathEarlyErrorPlugin({
   enabled: true,
-  fallbackEndpoint: 'https://example.com/api/error/log/add',
+  fallbackEndpoint: '/api/logs/early',
   fallbackTimeout: 10000,
   fallbackTransport: 'xhr',
-  formatPayload: function(errors, meta) {
-    // Return array → send one request per entry
-    return errors.map(function(e) {
-      return {
-        timestamp: e.timestamp,
-        systemName: meta.ua.indexOf('iPhone') !== -1 ? 'IOS' : 'WEB',
-        tip: 'early',
-        content: JSON.stringify({
-          level: 'error',
-          message: e.message,
-          error: e.stack ? { stack: e.stack } : null,
-          tags: { errorType: e.type },
-          context: { device: meta },
-        }),
-      };
-    });
+  formatPayload: function(errors) {
+    return { phase: 'startup', samples: errors };
   },
 });
 ```

@@ -1,155 +1,41 @@
-# 模块3：早期错误捕获
+# 模块 2　早期错误捕获
 
-## 📋 示例列表
+在主包执行前，HTML 中的脚本把启动错误暂存在页面内存中。主包启动后，由运行时接管。构建和运行时的插件均随 `aemeath-js` 提供。
 
-### 1. [basic.ts](./basic.ts) - 运行时配置
-
-**在 Logger 初始化时添加插件**
-
-```typescript
-import { EarlyErrorCapturePlugin } from 'aemeath-js';
-
-logger.use(
-  new EarlyErrorCapturePlugin({
-    enabled: true,
-  }),
-);
-```
-
-**功能**：
-
-- ✅ 提取 `window.__EARLY_ERRORS__` 中的早期错误
-- ✅ 统一上报到服务器
-
----
-
-### 2. [with-build-plugin.ts](./with-build-plugin.ts) - 完整配置 ⭐
-
-**构建时注入 + 运行时提取**
-
-#### 步骤1：构建配置
+## 1. 在构建时注入脚本
 
 ```typescript
 // rsbuild.config.ts
-import { rsbuildPlugin } from 'aemeath-js/build-plugins';
+import { defineConfig } from '@rsbuild/core';
+import { ameathEarlyErrorPlugin } from 'aemeath-js/build-plugins/rsbuild';
 
 export default defineConfig({
-  plugins: [
-    rsbuildPlugin({
-      enabled: process.env.NODE_ENV === 'production',
-      fallbackEndpoint: '/api/logs/early',
-    }),
-  ],
+  plugins: [ameathEarlyErrorPlugin({ enabled: true })],
 });
 ```
 
-#### 步骤2：运行时配置
+使用其他构建工具时，参考 [Vite、Webpack 及可选的兜底配置](./with-build-plugin.ts)。升级早期脚本时需要重新构建 HTML。使用独立脚本的项目需同步替换脚本文件。
 
-```typescript
-// src/utils/logger.ts
-import { EarlyErrorCapturePlugin } from 'aemeath-js';
+## 2. 选择一种运行时用法
 
-logger.use(
-  new EarlyErrorCapturePlugin({
-    enabled: true,
-  }),
-);
+- **推荐单例**。在入口模块首次调用 [initAemeath({ upload })](./with-build-plugin.ts)。已有上传配置时无需手动安装早期插件。需要过滤、脱敏或持久化时，在同一次初始化中配置。
+- **手动组装**。参见 [basic.ts](./basic.ts)。先安装清洗、上传及所需的其他处理插件，最后安装 `EarlyErrorCapturePlugin`。它会在安装时同步消费缓存。
+
+如果先调用 `getAemeath()` 创建了没有上传配置的实例，之后设置上传回调不会补发已经消费的记录。
+
+## 3. 检查交接结果
+
+在测试页的早期脚本之后、SDK 初始化之前，触发一条合成错误。
+
+```js
+window.dispatchEvent(new ErrorEvent('error', {
+  message: 'startup probe',
+  error: new Error('startup probe'),
+}));
 ```
 
-**完成！** 现在可以捕获：
+确保路由允许、容量充足，并让上传回调返回成功。正常放行时，模块入口的 `beforeSend` 与上传回调各收到一条带有 `tags.source === 'early-error'` 的日志。若 `beforeSend` 返回 `null`，应能观察到一次过滤且没有对应的上传。
 
-- ✅ 浏览器兼容性错误
-- ✅ 资源加载失败
-- ✅ Chunk 加载失败
-- ✅ React 挂载前的所有错误
+清空缓存只说明完成交接。空缓存和禁采路由也会停止早期监听和兜底定时器。主包未启动且配置了 `fallbackEndpoint` 时，早期脚本会尝试独立发送缓存数据，默认超时 30 秒。兜底通道不执行运行时的过滤和重试逻辑。
 
----
-
-## 🔄 工作流程
-
-```
-页面加载：
-  1. HTML 解析开始
-  2. 💡 监控脚本注入（<head> 第一个）
-  3. 开始监控错误
-  4. 错误暂存到 window.__EARLY_ERRORS__
-
-React/Vue 挂载：
-  5. Logger 初始化
-  6. EarlyErrorCapturePlugin 提取早期错误
-  7. 统一上报到服务器
-
-保底机制：
-  8. 如果 Logger 10秒内没初始化
-  9. 通过 fallbackEndpoint 上报
-  10. 确保错误不丢失
-```
-
----
-
-## 🎯 适用场景
-
-### 场景1：老旧浏览器兼容性检测
-
-```javascript
-// 捕获：
-// - Syntax errors in old browsers
-// - Polyfill missing
-// - ES6+ features not supported
-```
-
----
-
-### 场景2：资源加载失败
-
-```javascript
-// 捕获：
-// - CDN 资源加载失败
-// - Chunk 加载失败
-// - CSS/图片加载失败
-```
-
----
-
-### 场景3：Chunk 加载失败自动刷新
-
-```typescript
-// 在 EarlyErrorCapturePlugin 中已内置
-// Chunk 加载失败会自动刷新一次页面
-```
-
----
-
-## 🛠️ fallbackEndpoint 后端示例
-
-```javascript
-// Node.js + Express
-app.post('/api/logs/early', (req, res) => {
-  const { errors, type, timestamp } = req.body;
-
-  console.log('Early errors:', errors);
-
-  // 保存到数据库
-  await db.insert('early_errors', {
-    errors: JSON.stringify(errors),
-    type,
-    timestamp,
-    userAgent: req.headers['user-agent']
-  });
-
-  // 发送告警（可选）
-  if (errors.some(e => e.type === 'resource-error')) {
-    sendAlert('Resource loading failed!', { errors });
-  }
-
-  res.json({ success: true });
-});
-```
-
----
-
-## 📖 更多文档
-
-- [早期错误捕获-工程化方案](../../../../docs/logger/早期错误捕获-工程化方案.md)
-- [fallbackEndpoint 简明指南](../../../../docs/logger/fallbackEndpoint简明指南.md)
-- [集成到项目指南](../../../../docs/logger/集成到项目指南.md)
+[早期捕获指南](../../docs/zh/2-early-error-capture.md) · [上传插件](../../docs/zh/4-upload-plugin.md)

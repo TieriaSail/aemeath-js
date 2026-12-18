@@ -39,6 +39,8 @@ const {
 
   ErrorCapturePlugin,
   UploadPlugin,
+  DeduplicationPlugin,
+  SubmissionPlugin,
   SafeGuardPlugin,
   NetworkPlugin,
 
@@ -55,6 +57,12 @@ const {
   ErrorCategory,
 } = require('aemeath-js');
 ```
+
+For the `2.14.0-beta.0` target, set [`deduplication`](./13-deduplication.md) in the first `initAemeath` call.
+For [per-call tickets](./15-submission.md), install a `SubmissionPlugin` instance on the same logger as your upload plugin.
+Keep the miniprogram `platform` and `upload` settings. Rebuild npm after upgrading. No extra dependency is needed.
+
+The `2.14.0-beta.0` target supports [`payloadSanitize: { maxBytes: false }`](./10-payload-sanitize.md). This disables size-based splitting and rejection. Miniprogram storage quotas still apply.
 
 ### Intentionally excluded APIs
 

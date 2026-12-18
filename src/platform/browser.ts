@@ -18,7 +18,34 @@ import type {
 
 const errorHandlers = new WeakMap<Function, { previous: OnErrorEventHandler; active: boolean }>();
 
+function readEarlyFlush(): unknown {
+  try {
+    return typeof window === 'undefined'
+      ? undefined
+      : (window as { __flushEarlyErrors__?: unknown }).__flushEarlyErrors__;
+  } catch {
+    // Embedded hosts can expose inaccessible properties on window.
+    return undefined;
+  }
+}
+
+function currentWindowError(): Event | undefined {
+  try {
+    const event = window.event;
+    return event instanceof window.ErrorEvent && event.type === 'error' && event.currentTarget === window
+      ? event : undefined;
+  } catch {
+    // Without a reliable dispatch identity, never suppress a global error.
+    return undefined;
+  }
+}
+
 export function createBrowserAdapter(): PlatformAdapter {
+  // An error getter may initialize the SDK in the capture phase. In that
+  // case the deferred handoff and the new window.onerror see one dispatch.
+  // Never retain the thrown value or suppress another event for the same Error.
+  let transferred: WeakSet<Event> | undefined;
+
   let lastStorageError: unknown;
   return {
     type: 'browser',
@@ -92,7 +119,16 @@ export function createBrowserAdapter(): PlatformAdapter {
         const prev = window.onerror;
         const state = { previous: prev, active: true };
         const wrappedHandler: OnErrorEventHandler = (message, source, lineno, colno, error) => {
-          if (state.active) runCapture('global', () => handler({ message, source, lineno, colno, error }));
+          if (state.active) runCapture('global', () => {
+            if (transferred) {
+              const event = currentWindowError();
+              if (event && transferred.has(event)) {
+                transferred = undefined;
+                return;
+              }
+            }
+            handler({ message, source, lineno, colno, error });
+          });
           if (typeof prev === 'function') {
             return (prev as Function).call(window, message, source, lineno, colno, error);
           }
@@ -130,10 +166,7 @@ export function createBrowserAdapter(): PlatformAdapter {
 
     earlyCapture: {
       isInstalled(): boolean {
-        return (
-          typeof window !== 'undefined' &&
-          typeof (window as { __flushEarlyErrors__?: unknown }).__flushEarlyErrors__ === 'function'
-        );
+        return typeof readEarlyFlush() === 'function';
       },
 
       hasEarlyErrors(): boolean {
@@ -145,11 +178,23 @@ export function createBrowserAdapter(): PlatformAdapter {
       },
 
       flush(callback: (errors: EarlyError[]) => void): void {
-        if (typeof window === 'undefined') return;
-        const flushFn = (window as any).__flushEarlyErrors__;
-        if (typeof flushFn === 'function') {
+        const flushFn = readEarlyFlush();
+        if (typeof flushFn !== 'function') return;
+        const dispatch = currentWindowError();
+        if (!dispatch) {
           flushFn(callback);
+          return;
         }
+        // Only the same dispatch at request, deferred transfer and global
+        // observation qualifies. A delayed callback alone proves nothing.
+        const pending = new WeakSet([dispatch]);
+        let returned = false;
+        flushFn((errors: EarlyError[]) => {
+          const current = currentWindowError();
+          if (returned && current && pending.has(current) && errors.length) transferred = pending;
+          callback(errors);
+        });
+        returned = true;
       },
     },
   };

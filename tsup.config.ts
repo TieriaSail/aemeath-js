@@ -5,6 +5,8 @@ export default defineConfig([
   {
     entry: {
       index: 'src/index.ts',
+      'payload-codec': 'src/payload-codec/index.ts',
+      'plugins/PayloadCodecPlugin': 'src/plugins/PayloadCodecPlugin.ts',
       'core/Logger': 'src/core/Logger.ts',
       'plugins/ErrorCapturePlugin': 'src/plugins/ErrorCapturePlugin.ts',
       'plugins/BrowserApiErrorsPlugin': 'src/plugins/BrowserApiErrorsPlugin.ts',
@@ -18,6 +20,8 @@ export default defineConfig([
       'plugins/PayloadSanitizePlugin': 'src/plugins/PayloadSanitizePlugin.ts',
       'plugins/BeforeSendPlugin': 'src/plugins/BeforeSendPlugin.ts',
       'plugins/PerformancePlugin': 'src/plugins/PerformancePlugin.ts',
+      'plugins/SubmissionPlugin': 'src/plugins/SubmissionPlugin.ts',
+      'plugins/DeduplicationPlugin': 'src/plugins/DeduplicationPlugin.ts',
       'plugins/SafeGuardPlugin': 'src/plugins/SafeGuardPlugin.ts',
       'plugins/NetworkPlugin': 'src/plugins/NetworkPlugin.ts',
       'platform/browser': 'src/platform/browser.ts',
@@ -45,6 +49,7 @@ export default defineConfig([
     },
     format: ['esm', 'cjs'],
     dts: true,
+    noExternal: [/^pako(?:\/|$)/],
     splitting: true,
     sourcemap: false,
     clean: true,

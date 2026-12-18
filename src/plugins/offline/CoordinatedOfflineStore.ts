@@ -227,6 +227,8 @@ export interface OfflineRecordMeta {
 }
 
 export interface OfflineRecord extends OfflineRecordMeta {
+  /** Bounded logical receipt IDs. Never include the selector or its key. */
+  sharedIds?: string[];
   log: LogEntry;
 }
 

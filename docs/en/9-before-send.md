@@ -1,5 +1,7 @@
 # 9. `beforeSend` — End-of-Pipeline Interceptor (Redaction / Filtering / Enrichment)
 
+> The optional [whole-report codec](./14-payload-codec.md) runs after ordinary `afterLog` and plaintext redaction, before listeners and persistence. When using the codec or [submission tickets](./15-submission.md), throwing, asynchronous or invalid redaction results block delivery. The default fallback below applies to ordinary calls without a codec.
+
 > Available since `aemeath-js@2.4.0`.
 > Naming inspired by [Sentry's `beforeSend`](https://docs.sentry.io/platforms/javascript/configuration/filtering/#using-beforesend).
 

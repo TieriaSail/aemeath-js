@@ -1,0 +1,24 @@
+{
+  "value": {
+    "sampleId": "demo-1",
+    "text": "汉🙂"
+  },
+  "valid": {
+    "v": 1,
+    "codec": "gzip-json@1",
+    "rawBytes": 38,
+    "data": "H4sIAAAAAAAEE6tWKk7MLchJ9UxRslJKSc3N1zVU0lEqSa0oUbJSerax88P8mU1KtQB0epnwJgAAAA=="
+  },
+  "corrupt": {
+    "v": 1,
+    "codec": "gzip-json@1",
+    "rawBytes": 38,
+    "data": "H4sIAAAAAAAEE6tWKk7MLchJ9UxRslJKSc3N1zVU0lEqSa0oUbJSerax88P8mU1KtQB1epnwJgAAAA=="
+  },
+  "unknownVersion": {
+    "v": 2,
+    "codec": "gzip-json@1",
+    "rawBytes": 38,
+    "data": "H4sIAAAAAAAEE6tWKk7MLchJ9UxRslJKSc3N1zVU0lEqSa0oUbJSerax88P8mU1KtQB0epnwJgAAAA=="
+  }
+}

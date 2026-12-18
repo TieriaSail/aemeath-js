@@ -19,8 +19,13 @@ import type {
 } from '../types';
 import { PluginPriority } from '../types';
 import type { PlatformAdapter } from '../platform/types';
+import { isolateAttemptBody, sendPreparedPayload } from '../payload-codec/transport';
 import { generateId } from '../utils/generateId';
-import { errorIdentity } from '../utils/errorIdentity';
+import { POLICY, createPolicy, readDeduplication, resolvePolicy, type DeduplicationOptions, type Policy } from './deduplication/policy';
+import { WATCH, PERSISTED, SubmissionRegistry, type Observer } from './submission/registry';
+import { RECEIPTS, ReceiptLedger } from './deduplication/receipts';
+import { cacheIdentity, restoreIdentity } from './deduplication/cache';
+import { planDeduplication, type DeduplicationItem } from './deduplication/queue';
 import { readUploadField, snapshotUploadResult, uploadErrorText } from '../utils/uploadCallback';
 import { getSdkSplitId } from '../utils/splitIdentity';
 import {
@@ -32,10 +37,7 @@ import { getCrossTabDeliveryCapability } from './offline/CrossTabCapability';
 /**
  * 队列中的日志项
  */
-interface QueuedLog {
-  /** 日志内容 */
-  log: LogEntry;
-
+interface QueuedLog extends DeduplicationItem {
   /** 优先级（数字越大越优先） */
   priority: number;
 
@@ -59,9 +61,6 @@ interface QueuedLog {
    * 只靠它的话，一条日志可能永远达不到暂停阈值而无限重试。
    */
   transportAttempts?: number;
-
-  /** 入队来源（`requeue()` 传入；离线补传为 `offline-replay`） */
-  source?: string;
 
   /** 进入冷却等待区的次数（用于跨周期退避） */
   parkCount?: number;
@@ -132,7 +131,7 @@ interface NormalizedUploadFailure {
  * 日志被丢弃的原因
  */
 export type UploadDropReason =
-  /** 服务端明确表示不必重试（`shouldRetry: false` 或 `retryReason: 'payload'`） */
+  /** 上报明确不重试，或仅清洗模式无法生成可序列化的日志 */
   | 'no-retry'
   /** legacy 策略下重试预算耗尽 */
   | 'max-retries'
@@ -177,6 +176,8 @@ export type UploadDropCallback = (log: LogEntry, info: UploadDropInfo) => void;
  * 上传结果
  */
 export interface UploadResult {
+  /** Required on the final chunk after the receiver confirms the complete group. */
+  completedGroup?: string;
   /** 是否成功 */
   success: boolean;
   /** 是否需要重试（仅在 success = false 时有效） */
@@ -330,6 +331,9 @@ export type PriorityCallback = (log: LogEntry) => number;
  * 上传插件配置
  */
 export interface UploadPluginOptions {
+  /** Also applies to SafeGuard on this logger. Defaults to legacy content merging. */
+  deduplication?: DeduplicationOptions;
+
   /**
    * 上传回调函数（必需）
    *
@@ -914,7 +918,43 @@ export class UploadPlugin implements AemeathPlugin {
    */
   private emitTarget: AemeathInterface | null = null;
 
+  private readonly deduplicationPolicy?: Policy;
+  private ledger?: ReceiptLedger;
+
+  /** @internal Shared by storage plugins across SDK entry points. */
+  get [RECEIPTS](): ReceiptLedger { return this.ledger ??= new ReceiptLedger(); }
+
+  /** @internal Conservative preflight for explicit submissions. No slot reservation or second queue. */
+  [WATCH](ids: readonly string[], splitId: string | undefined, observer: Observer): (() => void) | string {
+    if (this.destroyed || !this.logger) return 'upload-unavailable';
+    const ledger = this[RECEIPTS];
+    if (ids.some(id => this.isPending(id) || ledger.subscriptions?.has(id))) return 'identity-conflict';
+    if (splitId !== undefined && (this.hasActiveSplitOwner(splitId) || this.getRejectedSplitReason(splitId))) {
+      return 'identity-conflict';
+    }
+    let used = this.queue.length + this.parked.size;
+    for (const admission of this.pendingSplitAdmissions.values()) used += admission.items.size;
+    if (ids.length > this.config.queue.maxSize) return 'group-too-large';
+    if (used + ids.length > this.config.queue.maxSize) return 'queue-overflow';
+    return (ledger.subscriptions ??= new SubmissionRegistry()).watch(ids, observer);
+  }
+
+  /** @internal Confirm only after the offline transaction has committed. */
+  [PERSISTED](id: string): void { this.ledger?.subscriptions?.update(id, 'persisted'); }
+
+  /** Logical sharing, conflicting content and independent-key fallbacks. */
+  public getDeduplicationStats(): import('../types').DeduplicationStats {
+    return this.ledger?.getStats() ?? { shared: 0, conflicts: 0, fallbacks: 0 };
+  }
+
+  // Direct uninstall can leave an old registry reference after a remount.
+  [POLICY](host: AemeathInterface): Policy | undefined {
+    return this.logger === host ? this.deduplicationPolicy : undefined;
+  }
+
   constructor(options: UploadPluginOptions) {
+    const deduplication = readDeduplication(options);
+    if (deduplication) this.deduplicationPolicy = createPolicy(deduplication);
     this.debugEnabled = options.debug ?? false;
     const clamp = (v: number | undefined, fallback: number, min: number) =>
       v != null && Number.isFinite(v) && v >= min ? v : fallback;
@@ -1293,6 +1333,7 @@ export class UploadPlugin implements AemeathPlugin {
     this.releaseCacheKey();
 
     this.destroyed = true;
+    this.ledger?.subscriptions?.stop();
 
     if (this.timer) {
       clearInterval(this.timer);
@@ -1521,12 +1562,19 @@ export class UploadPlugin implements AemeathPlugin {
     host: AemeathInterface | null = this.logger ?? this.emitTarget,
   ): void {
     if (!host) return;
+    const notify = this.ledger?.transition(event, payload);
+    if (notify && event === 'upload:drop') {
+      const { log, source } = payload as AemeathEventMap['upload:drop'];
+      if (source === 'offline-store' && this.isPending(log.logId)) this.ledger?.defer(log, true);
+    }
     try {
       host.emit(event, payload);
     } catch (err) {
       // AemeathLogger 会隔离监听器异常，但插件也允许安装到手写 AemeathInterface。
       // 自定义 emit 若抛错，绝不能让已出队条目卡成永久 in-flight。
       this.warn(`Host emit failed for "${String(event)}":`, err);
+    } finally {
+      notify?.(host);
     }
   }
 
@@ -1832,6 +1880,12 @@ export class UploadPlugin implements AemeathPlugin {
    */
   public acknowledgeDelivered(logId: string): void {
     if (!this.isCrossTabRecoveryOptedIn()) return;
+    const owner = this.ledger && (this.queue.find(item => item.log.logId === logId)
+      ?? this.parked.get(logId) ?? this.inFlight.get(logId));
+    const notify = owner && this.ledger?.transition('upload:success', { log: owner.log });
+    // Another tab may have claimed a durable record after this queue evicted its mirror.
+    if (!owner) this.ledger?.subscriptions?.update(logId, 'remote-delivered');
+    const host = this.logger;
     this.queue = this.queue.filter((item) => item.log.logId !== logId);
     this.parked.delete(logId);
     for (const [splitId, admission] of this.pendingSplitAdmissions) {
@@ -1847,6 +1901,7 @@ export class UploadPlugin implements AemeathPlugin {
     this.scheduleParkWake();
     this.scheduleCacheSave();
     this.scheduleNextRun();
+    if (host) notify?.(host);
   }
 
   /**
@@ -1948,12 +2003,43 @@ export class UploadPlugin implements AemeathPlugin {
     );
   }
 
+  private *pendingOwners(): Iterable<QueuedLog> {
+    yield* this.queue;
+    yield* this.inFlight.values();
+    yield* this.parked.values();
+  }
+
   private enqueueFreshItem(
     item: QueuedLog,
     opts: { announce?: boolean } = {},
   ): void {
     this.normalizeQueuedItem(item);
     if (this.isPending(item.log.logId)) return;
+    // An aborted recovery transfer returns the original cache items here.
+    // Re-evaluation would change their identity when the page policy changed.
+    const policy = !item.restoredFromCache ? resolvePolicy(this.logger, this) : undefined;
+    if (policy?.(item.log.level)) {
+      item.deduplication = 'logId-v1';
+      // Native splits, evidence and replay have their own ownership contracts.
+      // A selector only observes new, final records, never an offline retry.
+      if (policy.custom && opts.announce && !item.source && !item.deliveryReceipt &&
+          !item.log.error?.evidence && item.log.tags?.splitId === undefined && this.logger) {
+        const host = this.logger;
+        const epoch = this.lifecycleEpoch;
+        const scope = this.config.deliveryScope;
+        const active = () => !this.destroyed && this.lifecycleEpoch === epoch && this.config.deliveryScope === scope;
+        const ledger = this[RECEIPTS];
+        const result = ledger.prepare(item, policy, scope, epoch, () => this.pendingOwners(), active);
+        if (!active()) return;
+        if (result?.event.decision === 'shared') {
+          if (this.config.cache.enabled) this.scheduleCacheSave();
+        } else {
+          this.addToQueue(item, opts);
+        }
+        if (result) ledger.announce(host, result);
+        return;
+      }
+    }
     const rawSplitId = item.log.tags?.splitId;
     const rawIndex = item.log.tags?.splitIndex;
     const rawTotal = item.log.tags?.splitTotal;
@@ -2129,6 +2215,11 @@ export class UploadPlugin implements AemeathPlugin {
       commit();
       return true;
     }
+
+    // Priority hooks and log listeners may reenter after the preflight.
+    // A fresh tracked admission must never evict a resident to make room.
+    if (this.ledger?.subscriptions && incoming.some(item =>
+      !item.source && this.ledger?.subscriptions?.has(item.log.logId))) return false;
 
     const inFlightSplitIds = new Set(
       Array.from(this.inFlight.values(), (item) =>
@@ -2369,6 +2460,7 @@ export class UploadPlugin implements AemeathPlugin {
       this.inFlight.has(logId) ||
       this.parked.has(logId) ||
       this.queue.some((item) => item.log.logId === logId) ||
+      this.ledger?.owns(this.pendingOwners(), logId) === true ||
       Array.from(this.pendingSplitAdmissions.values()).some((admission) =>
         Array.from(admission.items.values()).some(
           (item) => item.log.logId === logId,
@@ -2419,7 +2511,7 @@ export class UploadPlugin implements AemeathPlugin {
 
   /** 是否正在飞行（已出队、等 onUpload）。Offline uninstall 墓碑只认这个，不含排队。 */
   public isInFlight(logId: string): boolean {
-    return this.inFlight.has(logId);
+    return this.inFlight.has(logId) || this.ledger?.owns(this.inFlight.values(), logId) === true;
   }
 
   private park(item: QueuedLog, failure: NormalizedUploadFailure): void {
@@ -3258,6 +3350,7 @@ export class UploadPlugin implements AemeathPlugin {
   private async attemptUpload(item: QueuedLog): Promise<'done' | 'paused'> {
     let result: UploadResult | undefined;
     let thrown: unknown;
+    let bindingInterrupted = false;
     const epoch = this.lifecycleEpoch;
     const scope = this.config.deliveryScope;
     const optional = this.isOptionalObservation(item);
@@ -3322,16 +3415,23 @@ export class UploadPlugin implements AemeathPlugin {
     try {
       let timeoutId: ReturnType<typeof setTimeout> | undefined;
       let uploadPromise: Promise<UploadResult> | undefined;
+      let expired = false;
       try {
         // 同步抛错必须落成 rejected Promise，不能冒泡出 attemptUpload
         try {
           // Preparing the request copy can invoke host getters too. Keep failures
           // in the same ownership/retry path as a throwing upload callback.
-          const logWithRequestId = this.decorateForUpload(item.log, deliveryAttempt);
+          const logWithRequestId = this.decorateForUpload(this.ledger?.forAttempt(item.log) ?? item.log, deliveryAttempt);
           if (observationCancelled()) return 'done';
-          uploadPromise = Promise.resolve(
-            this.config.onUpload(logWithRequestId),
-          );
+          const callback = this.config.onUpload;
+          uploadPromise = sendPreparedPayload(logWithRequestId, this.config, () => {
+            if (expired || this.destroyed || this.lifecycleEpoch !== epoch || this.config.deliveryScope !== scope
+                || item.deliveryReceipt?.isSettled() || observationCancelled()) return false;
+            // The SDK stopped between chunks. Distinguish this from an actual
+            // failed request (including a callback returning 'cancelled').
+            bindingInterrupted = this.callbackPaused || this.config.onUpload !== callback;
+            return !bindingInterrupted;
+          });
         } catch (syncError) {
           uploadPromise = Promise.reject(syncError);
         }
@@ -3340,6 +3440,7 @@ export class UploadPlugin implements AemeathPlugin {
           uploadPromise,
           new Promise<UploadResult>((_, reject) => {
             timeoutId = setTimeout(() => {
+              expired = true;
               const timeout = new Error(
                 `Upload timeout (${UPLOAD_TIMEOUT_MS}ms)`,
               );
@@ -3528,7 +3629,7 @@ export class UploadPlugin implements AemeathPlugin {
       // 退避按"这是第几次失败"计算，所以要在 retryCount 自增之前取值
       const attemptIndex = item.retryCount;
 
-      if (!transportFailure) {
+      if (!transportFailure && !bindingInterrupted) {
         if (item.retryCount >= this.config.queue.maxRetries) {
           if (legacy) {
             if (item.deliveryReceipt) {
@@ -3560,7 +3661,7 @@ export class UploadPlugin implements AemeathPlugin {
       item.lastRetryReason = failure.reason as RetryableUploadReason;
       const now = Date.now();
       const localNotBefore = deadlineAfter(
-        this.computeBackoff(attemptIndex),
+        bindingInterrupted && this.callbackPaused ? 0 : this.computeBackoff(attemptIndex),
         now,
       );
       item.serverNotBefore =
@@ -3676,7 +3777,7 @@ export class UploadPlugin implements AemeathPlugin {
     if (this.pendingDropCount > 0) {
       tags.droppedSinceLastReport = this.pendingDropCount;
     }
-    const decorated = { ...log, requestId: generateId(), tags };
+    const decorated = isolateAttemptBody({ ...log, requestId: generateId(), tags });
     return deliveryAttempt === undefined
       ? decorated
       : { ...decorated, deliveryAttempt };
@@ -3747,114 +3848,15 @@ export class UploadPlugin implements AemeathPlugin {
     }, this.config.queue.uploadInterval);
   }
 
-  /**
-   * 队列去重
-   *
-   * 对队列中的日志进行去重，保留信息最完整的那条
-   * 判断依据：
-   * 1. 相同 hash 的日志视为重复
-   * 2. 保留 stack 最长的那条
-   */
   private deduplicateQueue(): void {
-    // Already committed members must notify the same host across reentrant callbacks.
+    if (this.queue.length <= 1) return;
     const host = this.logger ?? this.emitTarget;
-    if (this.queue.length <= 1) {
-      return;
-    }
-
-    // 按 hash 分组
-    const groups = new Map<string, QueuedLog[]>();
-    // 补传进来的条目不参与去重：它们由 OfflinePersistencePlugin 按 logId 记账，
-    // 被合并掉就再也等不到 upload:success，持久层里会留下永远删不掉的残留
-    const exempt: QueuedLog[] = [];
-    // 分片按 splitId 归拢，整组一起比对
-    const splitGroups = new Map<string, QueuedLog[]>();
-
-    for (const item of this.queue) {
-      // Evidence occurrences are independent observations, even when messages
-      // and stacks match. Object identity links them without losing counts.
-      const splitId = getSdkSplitId(item.log);
-      if (splitId !== undefined) {
-        const bucket = splitGroups.get(splitId) || [];
-        bucket.push(item);
-        splitGroups.set(splitId, bucket);
-        continue;
-      }
-      if (item.source || item.log.error?.evidence?.schemaVersion === 1) {
-        exempt.push(item);
-        continue;
-      }
-      const hash = this.generateLogHash(item.log);
-      const group = groups.get(hash) || [];
-      group.push(item);
-      groups.set(hash, group);
-    }
-
-    // 分片必须整组去重，不能逐片去重。
-    //
-    // 逐片比对时，两组内容相同的分片会各自独立合并，胜出的分片可能来自不同的
-    // splitId —— 后端拿到一堆 splitId 互不相同的碎片，哪一组都拼不回来。
-    // 整组比对则要么整组留下、要么整组丢掉，始终自洽。
-    const deduplicatedSplits: QueuedLog[] = [];
-    const dropped: QueuedLog[] = [];
-    let splitDuplicateCount = 0;
-    const seenSplitSignatures = new Map<string, string>();
-    for (const [splitId, bucket] of splitGroups) {
-      // Only one fragment carries error.evidence; its siblings must share the
-      // exemption, including replay fragments tracked by delivery identity.
-      if (bucket.some(item => item.source || item.log.error?.evidence?.schemaVersion === 1 ||
-        Number(item.log.tags?.splitTotal) !== bucket.length)) {
-        // A prior run may already have delivered the evidence-bearing fragment.
-        // Partial groups cannot be compared as if they were complete logs.
-        exempt.push(...bucket);
-        continue;
-      }
-      const signature = bucket
-        .map((it) => this.generateLogHash(it.log))
-        .sort()
-        .join('|');
-      const owner = seenSplitSignatures.get(signature);
-      if (owner === undefined) {
-        seenSplitSignatures.set(signature, splitId);
-        deduplicatedSplits.push(...bucket);
-      } else {
-        splitDuplicateCount += bucket.length;
-        dropped.push(...bucket);
-      }
-    }
-
-    // 每组保留最完整的那条
-    const deduplicated: QueuedLog[] = [];
-    let duplicateCount = 0;
-
-    for (const group of groups.values()) {
-      if (group.length === 1) {
-        deduplicated.push(group[0]!);
-      } else {
-        // 多条重复日志，选择最完整的
-        const best = this.selectMostComplete(group);
-        if (best) {
-          deduplicated.push(best);
-          duplicateCount += group.length - 1;
-          for (const duplicate of group) {
-            if (duplicate === best) continue;
-            dropped.push(duplicate);
-          }
-        }
-      }
-    }
-
-    const totalDuplicates = duplicateCount + splitDuplicateCount;
     const previousLength = this.queue.length;
-    const next = deduplicated.concat(deduplicatedSplits, exempt);
-    // 队列替换是提交边界。必须先提交，再通知外部；否则 onDrop 内同步 requeue
-    // 的自救日志会被下面这次赋值静默覆盖。
-    this.queue = next;
-    this.queue.sort((a, b) => b.priority - a.priority);
-    if (totalDuplicates > 0) {
-      this.log(
-        `Deduplicated ${totalDuplicates} logs, ${previousLength} -> ${next.length}`,
-      );
+    const { kept, dropped } = planDeduplication(this.queue);
+    // Commit before external callbacks: onDrop may synchronously requeue.
+    this.queue = kept.sort((a, b) => b.priority - a.priority);
+    if (dropped.length > 0) {
+      this.log(`Deduplicated ${dropped.length} logs, ${previousLength} -> ${kept.length}`);
     }
     for (const duplicate of dropped) {
       this.reportDrop(duplicate, {
@@ -3862,79 +3864,6 @@ export class UploadPlugin implements AemeathPlugin {
         retryCount: duplicate.retryCount,
       }, host);
     }
-  }
-
-  /**
-   * 生成无碰撞的结构键（用于去重）
-   *
-   * 使用日志消息、错误类型/内容和原始位置构造结构键
-   */
-  private generateLogHash(log: LogEntry): string {
-    const parts: string[] = [];
-
-    // 0. 分片：同一条日志拆出的分片内容各不相同，必须各自独立上报。
-    //
-    // 只掺 序号/总数，**不掺 splitId** —— 后者是随机值，掺进来会让两条内容完全相同
-    // 的日志算出互不相交的 hash，去重彻底失效（实测 1 次上报变 6 次）。
-    // 跨分组的误合并由 deduplicateQueue 按整组比对来防，不靠这里的随机数。
-    if (getSdkSplitId(log) !== undefined) {
-      parts.push(
-        `split:${String(log.tags?.splitIndex ?? '')}/${String(log.tags?.splitTotal ?? '')}`,
-      );
-    }
-
-    // 1. 日志级别
-    parts.push(log.level);
-
-    // 2. 消息
-    parts.push(log.message || '');
-
-    // Legacy/manual entries still participate in queue deduplication. A shared
-    // call site alone does not identify the error; retain its type and message,
-    // and use browser/resource location when no original stack frame exists.
-    const error = log.error;
-    if (error) parts.push(...errorIdentity(error));
-
-    // 可靠投递不能用 32-bit 摘要决定“永久丢弃”。队列上限很小，直接保留结构化
-    // 字符串键的内存成本可控，并消除了哈希碰撞与分隔符歧义造成的误去重。
-    return JSON.stringify(parts);
-  }
-
-  /**
-   * 从重复日志中选择最完整的那条
-   *
-   * 判断依据：stack 长度最长的
-   */
-  private selectMostComplete(group: QueuedLog[]): QueuedLog | undefined {
-    if (group.length === 0) return undefined;
-
-    let best = group[0]!;
-    let bestStackLength = this.getStackLength(best.log);
-
-    for (let i = 1; i < group.length; i++) {
-      const current = group[i]!;
-      const currentStackLength = this.getStackLength(current.log);
-
-      if (currentStackLength > bestStackLength) {
-        best = current;
-        bestStackLength = currentStackLength;
-      }
-    }
-
-    return best;
-  }
-
-  /**
-   * 获取日志中 error 的 stack 长度
-   */
-  private getStackLength(log: LogEntry): number {
-    const error = log.error;
-    if (error?.stack) {
-      return typeof error.stack === 'string'
-        ? error.stack.split('\n').length
-        : 0;
-    }
-    return 0;
   }
 
   /**
@@ -4064,7 +3993,8 @@ export class UploadPlugin implements AemeathPlugin {
         // TTL 基准是"写入缓存的时刻"而不是"日志入队的时刻"：
         // 后者会让一条断网 59 分钟才存盘的日志下次打开只剩 1 分钟有效期
         cachedAt,
-        source: item.source,
+        ...cacheIdentity(item),
+        sharedIds: this.ledger?.snapshot(item.log),
         parkCount: item.parkCount,
         parkedUntil: item.parkedUntil,
         lastRetryReason: item.lastRetryReason,
@@ -4109,6 +4039,7 @@ export class UploadPlugin implements AemeathPlugin {
 
         const now = Date.now();
         const validLogs: QueuedLog[] = [];
+        let reservedIds: Set<string> | undefined;
         for (const raw of parsed) {
           if (
             raw == null ||
@@ -4119,7 +4050,7 @@ export class UploadPlugin implements AemeathPlugin {
           ) {
             continue;
           }
-          const item = raw as QueuedLog & { cachedAt?: number };
+          const item = raw as QueuedLog & { cachedAt?: number; sharedIds?: unknown };
           if (
             typeof item.log.message !== 'string' ||
             !['debug', 'info', 'track', 'warn', 'error'].includes(
@@ -4129,6 +4060,14 @@ export class UploadPlugin implements AemeathPlugin {
               (item.log.tags === null || typeof item.log.tags !== 'object'))
           ) {
             continue;
+          }
+          // Offline replay owns a sealed group even if the new installation
+          // no longer selects this level. Its source already prevents merging.
+          if ((item.deduplication === 'logId-v1' || item.source === 'offline-replay') && item.sharedIds !== undefined) {
+            reservedIds ??= new Set(parsed.map(row => row?.log?.logId));
+            const members = this[RECEIPTS].restore(item.log, item.sharedIds, reservedIds);
+            if (members) for (const id of members) reservedIds.add(id);
+            delete item.sharedIds;
           }
           // 旧版本缓存没有 cachedAt，退回用入队时间判断，保持向后兼容
           const hasCachedAt = Object.prototype.hasOwnProperty.call(
@@ -4172,6 +4111,7 @@ export class UploadPlugin implements AemeathPlugin {
           this.normalizeQueuedItem(item);
           // 只在内存中标记 cache 来源，对外 source 保持 2.5.2 语义。
           item.restoredFromCache = true;
+          restoreIdentity(item);
           item.parkCount = Number.isFinite(item.parkCount)
             ? Math.max(0, Math.floor(item.parkCount!))
             : undefined;

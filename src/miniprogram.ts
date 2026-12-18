@@ -26,12 +26,17 @@ import {
   type UploadDropCallback,
   type UploadBindingOptions,
 } from './plugins/UploadPlugin';
+import { installPayloadCodec, readPayloadCodec } from './plugins/installPayloadCodec';
+import type { PayloadCodecPluginOptions } from './plugins/PayloadCodecPlugin';
 import { PayloadSanitizePlugin } from './plugins/PayloadSanitizePlugin';
+import type { PayloadSanitizeOptions } from './utils/payloadSanitize';
 import {
   OfflinePersistencePlugin,
   purgeOfflinePersistenceStorage,
   type OfflinePersistencePluginOptions,
 } from './plugins/OfflinePersistencePlugin';
+import { DeduplicationPlugin, type DeduplicationOptions } from './plugins/DeduplicationPlugin';
+import { readDeduplication } from './plugins/deduplication/policy';
 import { SafeGuardPlugin, type SafeGuardMode } from './plugins/SafeGuardPlugin';
 import { NetworkPlugin, type NetworkLogType, type NetworkErrorType } from './plugins/NetworkPlugin';
 import { BeforeSendPlugin } from './plugins/BeforeSendPlugin';
@@ -88,6 +93,9 @@ export type {
   UploadQueueStatusItem,
 } from './plugins/UploadPlugin';
 
+export type { PayloadChunk, PayloadSplitOptions } from './payload-codec/chunks';
+export { PayloadCodecPlugin } from './plugins/PayloadCodecPlugin';
+export type { PayloadCodecPluginOptions };
 export { PayloadSanitizePlugin };
 export type {
   PayloadSanitizePluginOptions,
@@ -100,7 +108,11 @@ export type {
   OfflinePersistenceStatus,
 } from './plugins/OfflinePersistencePlugin';
 
-export { SafeGuardPlugin };
+export { SubmissionPlugin } from './plugins/SubmissionPlugin';
+export type { SubmissionOptions, SubmissionTicket, SubmissionSnapshot, SubmissionLevel } from './plugins/SubmissionPlugin';
+export { DeduplicationPlugin, SafeGuardPlugin };
+export type { DeduplicationOptions };
+export type { DeliveryReceipt, DeliveryGroup, DeduplicationDecision, DeduplicationStats } from './types';
 export type {
   SafeGuardPluginOptions,
   SafeGuardMode,
@@ -165,7 +177,10 @@ export type ErrorCaptureConfig =
  * - 删除 `browserApiErrors`（浏览器专用）
  * - 保留 `errorCapture` / `network` / `safeGuard` / `upload` / `context` 等
  */
-export interface AemeathInitOptions {
+export interface AemeathInitOptions<Limit extends number | false = number> {
+  /** Defaults to content merging. Set strategy to logId to preserve independent deliveries. */
+  deduplication?: DeduplicationOptions;
+
   /**
    * 平台适配器（必填）
    *
@@ -243,8 +258,11 @@ export interface AemeathInitOptions {
    * 载荷清洗 @default true
    *
    * Data URL / 二进制占位、单字段超限拒绝、整包超限按字段拆分。
+   * `{ maxBytes: false }` 保留清洗，只关闭体积限制。
    */
-  payloadSanitize?: boolean | { maxBytes?: number };
+  payloadSanitize?: boolean | PayloadSanitizeOptions<Limit>;
+  /** Opt in to one sealed context per selected log. Requires a matching receiver. */
+  payloadCodec?: PayloadCodecPluginOptions | false;
 
   /**
    * 断网续传 @default true
@@ -360,7 +378,14 @@ export interface AemeathInitOptions {
  * });
  * ```
  */
-export function initAemeath(options: AemeathInitOptions): AemeathLogger {
+export function initAemeath(options: AemeathInitOptions<number | false>): AemeathLogger;
+export function initAemeath(options: AemeathInitOptions): AemeathLogger;
+export function initAemeath(options: AemeathInitOptions<number | false>): AemeathLogger {
+  // A fallback logger can still be configured. Never change the wire format
+  // or identity policy underneath an uploader already accepting records.
+  const canConfigureDelivery = !globalAemeath?.hasPlugin('upload');
+  const payloadCodec = canConfigureDelivery ? readPayloadCodec(options) : undefined;
+  const deduplication = canConfigureDelivery ? readDeduplication(options) : undefined;
   const requestedOfflinePersistence = options?.offlinePersistence;
   if (globalAemeath) {
     // 重复 init：整个 options 不会被再次应用，但下面的「可挽救」选项会被增量应用：
@@ -369,17 +394,25 @@ export function initAemeath(options: AemeathInitOptions): AemeathLogger {
     //     这里**增量补装**，否则用户在多模块场景下传 upload 会被静默吞掉。
     //     （与 web 端 singleton/index.ts 修复对称。）
     const honored: string[] = [];
-    if (options && options.beforeSend !== undefined) {
+    if (deduplication && !globalAemeath.hasPlugin('deduplication')) {
+      globalAemeath.use(new DeduplicationPlugin(deduplication));
+      honored.push('deduplication');
+    }
+    const installingCodec = payloadCodec && !globalAemeath.hasPlugin('payload-codec');
+    if (!installingCodec && options && options.beforeSend !== undefined) {
       const existing = globalAemeath.getPluginInstance('before-send') as BeforeSendPlugin | undefined;
       if (existing && typeof existing.setHook === 'function') {
         existing.setHook(options.beforeSend);
         honored.push('beforeSend');
       }
     }
-    if (options?.payloadSanitize === false) {
+    if (installingCodec) {
+      if (installPayloadCodec(globalAemeath, options, payloadCodec)) honored.push('beforeSend');
+      honored.push('payloadCodec', 'payloadSanitize');
+    } else if (!globalAemeath.hasPlugin('payload-codec') && options?.payloadSanitize === false) {
       // 与 singleton 入口对齐：显式关掉必须能撤销已装的实例
       if (globalAemeath.uninstall('payload-sanitize')) honored.push('payloadSanitize');
-    } else if (options?.payloadSanitize && !globalAemeath.hasPlugin('payload-sanitize')) {
+    } else if (options?.payloadSanitize && !globalAemeath.hasPlugin('payload-sanitize') && !globalAemeath.hasPlugin('payload-codec')) {
       globalAemeath.use(
         new PayloadSanitizePlugin(
           typeof options.payloadSanitize === 'object' ? options.payloadSanitize : {},
@@ -493,6 +526,8 @@ export function initAemeath(options: AemeathInitOptions): AemeathLogger {
     routeMatch: options.routeMatch,
   });
 
+  if (payloadCodec) installPayloadCodec(logger, options, payloadCodec);
+
   const ecOpt = options.errorCapture;
   const ecEnabled = ecOpt === undefined || ecOpt === true
     || (typeof ecOpt === 'object' && ecOpt.enabled !== false);
@@ -507,6 +542,7 @@ export function initAemeath(options: AemeathInitOptions): AemeathLogger {
     );
   }
 
+  if (deduplication) logger.use(new DeduplicationPlugin(deduplication));
   if (options.safeGuard?.enabled !== false) {
     logger.use(
       new SafeGuardPlugin({
@@ -576,13 +612,13 @@ export function initAemeath(options: AemeathInitOptions): AemeathLogger {
   }
 
   // 载荷清洗（默认启用，位于采集插件之后、beforeSend 之前）
-  if (options.payloadSanitize !== false) {
+  if (!payloadCodec && options.payloadSanitize !== false) {
     logger.use(
       new PayloadSanitizePlugin(
         typeof options.payloadSanitize === 'object' ? options.payloadSanitize : {},
       ),
     );
-  } else if (typeof console !== 'undefined' && console.warn) {
+  } else if (!payloadCodec && typeof console !== 'undefined' && console.warn) {
     console.warn(
       '[Aemeath] `payloadSanitize` is disabled. Data URLs, binary values and oversized text will '
         + 'be uploaded and cached as-is, which can break your upload endpoint, truncate database '
@@ -591,7 +627,7 @@ export function initAemeath(options: AemeathInitOptions): AemeathLogger {
   }
 
   // 全链路最终拦截 / 脱敏（priority: LATEST）
-  logger.use(new BeforeSendPlugin({ beforeSend: options.beforeSend }));
+  if (!payloadCodec) logger.use(new BeforeSendPlugin({ beforeSend: options.beforeSend }));
 
   globalAemeath = logger;
   return logger;

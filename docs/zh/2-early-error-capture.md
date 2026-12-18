@@ -77,7 +77,11 @@ module.exports = {
 
 #### 单例模式（推荐）
 
-`initAemeath()` 在检测到构建时早期错误脚本后，会自动注册 `EarlyErrorCapturePlugin`：
+**首次调用就传入 `initAemeath({ upload })`。** 已经这样初始化的项目无需调整配置。检测到早期脚本后，SDK 会在已启用的处理插件和单例就绪后自动安装 `EarlyErrorCapturePlugin`。即使缓存为空或当前路由禁采，也会关闭早期监听和兜底计时器。禁采路由上的缓存记录不会转发。
+
+早期错误现在和普通错误一样经过清洗、`beforeSend`、已配置的去重和上传流程。升级后可能看到此前漏报的启动错误。回调可能在初始化返回前同步执行，可以在回调中使用 `getAemeath()`，请勿读取尚未赋值的初始化返回变量。
+
+如果先调用 `getAemeath()` 创建没有上传插件的实例，早期缓存仍会被消费，之后添加上传回调不会补发历史记录。
 
 ```typescript
 import { initAemeath, getAemeath, classifyHttpUploadResponse } from 'aemeath-js';
@@ -105,18 +109,20 @@ const logger = getAemeath();
 
 #### 手动组装
 
+**最后安装早期插件。** 插件在安装时同步移交缓存。请先装好所需的清洗、过滤、上传和离线插件。插件优先级决定日志处理顺序，无法补发安装前的记录。
+
 ```typescript
 import {
   AemeathLogger,
   EarlyErrorCapturePlugin,
+  PayloadSanitizePlugin,
   UploadPlugin,
   classifyHttpUploadResponse,
 } from 'aemeath-js';
 
 const logger = new AemeathLogger();
 
-logger.use(new EarlyErrorCapturePlugin());
-
+logger.use(new PayloadSanitizePlugin());
 logger.use(
   new UploadPlugin({
     onUpload: async (log) => {
@@ -136,6 +142,8 @@ logger.use(
     },
   }),
 );
+
+logger.use(new EarlyErrorCapturePlugin());
 ```
 
 ✅ 现在可以捕获：
@@ -288,12 +296,14 @@ export default defineConfig({
 
 ## 💡 功能
 
+以下开关由构建插件写入 HTML。更新构建插件后请重新生成页面。使用独立脚本时请同步替换文件，以启用对异常缓存条目的隔离。已有脚本的正常缓存仍可移交给新版 SDK。
+
 ### Chunk 自动刷新
 
 Chunk 加载失败时自动刷新页面（只刷新一次），避免白屏。
 
 ```typescript
-new EarlyErrorCapturePlugin({
+ameathEarlyErrorPlugin({
   autoRefreshOnChunkError: true, // 默认开启
 });
 ```
@@ -303,7 +313,7 @@ new EarlyErrorCapturePlugin({
 自动检测浏览器是否支持 Promise、fetch、Array.includes 等特性。
 
 ```typescript
-new EarlyErrorCapturePlugin({
+ameathEarlyErrorPlugin({
   checkCompatibility: true, // 默认开启
 });
 ```
@@ -311,6 +321,8 @@ new EarlyErrorCapturePlugin({
 ### 保底上报（Fallback）
 
 如果担心 AemeathLogger 初始化失败（如 JS 加载失败），可以配置保底端点。超时后脚本会独立将错误发送到指定 URL。
+
+兜底脚本独立发送，不运行主包中的过滤、脱敏或重试插件。请单独核对数据范围与接收协议。
 
 #### 基础用法
 
@@ -328,25 +340,11 @@ ameathEarlyErrorPlugin({
 ```typescript
 ameathEarlyErrorPlugin({
   enabled: true,
-  fallbackEndpoint: 'https://example.com/api/error/log/add',
+  fallbackEndpoint: '/api/logs/early',
   fallbackTimeout: 10000,
   fallbackTransport: 'xhr',
-  formatPayload: function(errors, meta) {
-    // 返回数组 → 逐条上报，匹配后端单条接口
-    return errors.map(function(e) {
-      return {
-        timestamp: e.timestamp,
-        systemName: meta.ua.indexOf('iPhone') !== -1 ? 'IOS' : 'WEB',
-        tip: 'early',
-        content: JSON.stringify({
-          level: 'error',
-          message: e.message,
-          error: e.stack ? { stack: e.stack } : null,
-          tags: { errorType: e.type },
-          context: { device: meta },
-        }),
-      };
-    });
+  formatPayload: function(errors) {
+    return { phase: 'startup', samples: errors };
   },
 });
 ```

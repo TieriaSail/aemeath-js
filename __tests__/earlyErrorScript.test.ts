@@ -2,6 +2,7 @@
  * early-error-script 共享脚本测试
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { runInNewContext } from 'node:vm';
 import { getEarlyErrorCaptureScript } from '../src/build-plugins/early-error-script';
 
 describe('getEarlyErrorCaptureScript', () => {
@@ -169,8 +170,16 @@ describe('getEarlyErrorCaptureScript', () => {
       const script = getEarlyErrorCaptureScript({
         fallbackEndpoint: '/api/logs',
       });
-      // doFallback 函数内部应设置 __LOGGER_INITIALIZED__ = true
-      expect(script).toMatch(/function doFallback[\s\S]*?__LOGGER_INITIALIZED__ = true/);
+      const win = { addEventListener() {}, __EARLY_ERRORS__: [{}], __LOGGER_INITIALIZED__: false };
+      const schedule = vi.fn((_callback: () => void) => 1);
+      runInNewContext(script, {
+        window: win, navigator: {}, location: {}, screen: {}, setTimeout: schedule, clearTimeout() {},
+        XMLHttpRequest: class { open() {} setRequestHeader() {} send() {} },
+      });
+      expect(schedule).toHaveBeenCalledTimes(1);
+      schedule.mock.calls[0]![0]();
+      expect(win.__LOGGER_INITIALIZED__).toBe(true);
+      expect(win.__EARLY_ERRORS__).toEqual([]);
     });
 
     it('XHR 失败时应在 onerror 内告警（best-effort 语义，不再写回 __EARLY_ERRORS__）', () => {

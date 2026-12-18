@@ -82,7 +82,8 @@ plugins: [new AemeathEarlyErrorWebpackPlugin({ enabled: true })];
 import { ameathEarlyErrorPlugin } from 'aemeath-js/build-plugins/rsbuild';
 plugins: [ameathEarlyErrorPlugin({ enabled: true })];
 
-// 运行时配置
+// 手动组装时，先安装上传、清洗和过滤插件，再交接缓存。
+// 使用 initAemeath({ upload }) 时已自动接管，无需重复安装。
 import { EarlyErrorCapturePlugin } from 'aemeath-js';
 logger.use(new EarlyErrorCapturePlugin());
 ```
@@ -256,6 +257,7 @@ initAemeath({
 - [basic.ts](./10-offline-resilience/basic.ts) - 一行开启断网续传 ⭐
 - [observe-drops.ts](./10-offline-resilience/observe-drops.ts) - 拿到"哪条没送到、为什么"
 - [tuning.ts](./10-offline-resilience/tuning.ts) - 全部可调项
+- [clean-only.ts](./10-offline-resilience/clean-only.ts) - 保留清洗并对比整包与默认策略（目标版本 `2.14.0-beta.0`）
 
 ```typescript
 import { initAemeath } from 'aemeath-js';
@@ -276,6 +278,20 @@ initAemeath({
 ```
 
 ---
+
+### [模块12：同名采样事件与去重](./12-deduplication/)
+
+升级无需额外安装。若同名埋点需要逐条投递，参见[单例与手动安装](./12-deduplication/basic.ts)和[无网络对照示例](./12-deduplication/compare.mjs)。
+若多次调用可以共用一次上传，参见[自定义键与逐条回执](./12-deduplication/custom.mjs)。
+[安装建议](../docs/zh/13-deduplication.md) · [Setup guide](../docs/en/13-deduplication.md)
+
+### [模块13：整包压缩和独立解码](./13-payload-codec/)
+
+[单例和手动安装](./13-payload-codec/basic.ts) · [无网络回放](./13-payload-codec/replay.mjs) · [接入建议](../docs/zh/14-payload-codec.md) · [Setup guide](../docs/en/14-payload-codec.md)
+
+在仓库执行 `npm run build` 后运行 `node examples/13-payload-codec/replay.mjs`，核对两份同名报告、脱敏结果、正文和请求字节数。示例中的重复文字压缩率不代表实际数据。
+
+[按字节分片与接收端重组](./13-payload-codec/chunks.mjs)使用内存模拟接收端，演示两种上传格式和整组确认。构建后运行 `node examples/13-payload-codec/chunks.mjs`，检查每次请求都在字节预算内，且整组只有一次成功。详见[启用条件和回退](../docs/zh/14-payload-codec.md#压缩后按字节分片)。
 
 ### [推荐配置](./recommended-config.ts) ⭐
 
@@ -325,6 +341,10 @@ logger.updateContext('userId', '67890');
 ### 我想上报到服务器
 
 → [模块1](./1-error-capture/) + [模块4](./4-upload-plugin/)
+
+### 我希望同名埋点或分片分别上报
+
+→ [模块12：按级别启用 logId](./12-deduplication/)
 
 ### 我想捕获页面加载时的错误
 
@@ -384,3 +404,8 @@ logger.info('Hello World');
 ## Crash recovery / 崩溃恢复
 
 [Explicit worker example / 显式 Worker 示例](./11-crash-detection/README.md) · [English](../docs/en/12-crash-detection.md) · [中文](../docs/zh/12-crash-detection.md)
+## 14. 单次提交回执 / Submission tickets
+
+[安装、订阅与等待结果](./14-submission/basic.ts) · [使用说明](../docs/zh/15-submission.md) · [Setup guide](../docs/en/15-submission.md)
+
+保留已有上传配置。仅需统计每组共享次数时直接监听 `delivery:group`，需要查询每次提交结果时再安装 `SubmissionPlugin`。

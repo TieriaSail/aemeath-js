@@ -23,6 +23,9 @@
 | **Module 10** | 🧼 Payload Sanitize — Data URL / oversized payload handling | [View Docs](./en/10-payload-sanitize.md) |
 | **Module 12** | Crash recovery — explicit browser worker integration | [View Docs](./en/12-crash-detection.md) |
 | **Module 11** | 📴 Offline Persistence — persist offline, replay online | [View Docs](./en/11-offline-persistence.md) |
+| **Module 13** | Deduplication policy and plugin setup | [View Docs](./en/13-deduplication.md) |
+| **Module 14** | Whole-report compression, decoding and rollback | [View Docs](./en/14-payload-codec.md) |
+| **Module 15** | Submission tickets and group counts | [View Docs](./en/15-submission.md) |
 
 ### 🔗 Links
 
@@ -51,6 +54,9 @@
 | **模块 10** | 🧼 载荷清洗 — Data URL / 超大日志处理 | [查看文档](./zh/10-payload-sanitize.md) |
 | **模块 12** | 崩溃恢复 — 显式浏览器 Worker 接入 | [查看文档](./zh/12-crash-detection.md) |
 | **模块 11** | 📴 断网续传 — 离线落盘，联网补传 | [查看文档](./zh/11-offline-persistence.md) |
+| **模块 13** | 去重策略与插件安装建议 | [查看文档](./zh/13-deduplication.md) |
+| **模块 14** | 整包压缩、独立解码与回退 | [查看文档](./zh/14-payload-codec.md) |
+| **模块 15** | 单次提交回执与组内计数 | [查看文档](./zh/15-submission.md) |
 
 ### 🔗 链接
 

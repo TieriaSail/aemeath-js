@@ -19,12 +19,17 @@ import {
   type UploadDropCallback,
   type UploadBindingOptions,
 } from '../plugins/UploadPlugin';
+import { installPayloadCodec, readPayloadCodec } from '../plugins/installPayloadCodec';
+import type { PayloadCodecPluginOptions } from '../plugins/PayloadCodecPlugin';
 import { PayloadSanitizePlugin } from '../plugins/PayloadSanitizePlugin';
+import type { PayloadSanitizeOptions } from '../utils/payloadSanitize';
 import {
   OfflinePersistencePlugin,
   type OfflinePersistencePluginOptions,
 } from '../plugins/OfflinePersistencePlugin';
 import { purgeBrowserOfflinePersistenceStorage as purgeOfflinePersistenceStorage } from '../plugins/offline/BrowserOfflinePersistencePurge';
+import { DeduplicationPlugin, type DeduplicationOptions } from '../plugins/DeduplicationPlugin';
+import { readDeduplication } from '../plugins/deduplication/policy';
 import { SafeGuardPlugin, type SafeGuardMode } from '../plugins/SafeGuardPlugin';
 import {
   NetworkPlugin,
@@ -38,7 +43,7 @@ import type { PlatformAdapter } from '../platform/types';
 import { detectPlatform } from '../platform/detect';
 import type { RouteMatchConfig } from '../utils/routeMatcher';
 
-export type { RouteMatchConfig };
+export type { RouteMatchConfig, DeduplicationOptions };
 
 export type ErrorCaptureConfig =
   | boolean
@@ -79,7 +84,10 @@ let offlinePersistenceOptions: OfflinePersistencePluginOptions = {};
  * });
  * ```
  */
-export interface AemeathInitOptions {
+export interface AemeathInitOptions<Limit extends number | false = number> {
+  /** Defaults to content merging. Set strategy to logId to preserve independent deliveries. */
+  deduplication?: DeduplicationOptions;
+
   /**
    * 平台适配器
    *
@@ -254,15 +262,15 @@ export interface AemeathInitOptions {
    * - 单字段超过上限 → 整条丢弃并 `console.error`
    * - 整包超过上限 → 按字段拆成多条上报，内容不丢
    *
+   * `{ maxBytes: false }` 只关闭体积限制。传入 `false` 则关闭整个插件。
    * 关闭后超大日志会原样进入上传队列与本地缓存，可能导致上报失败、
    * 数据库字段截断、存储配额打满 —— 关闭时会输出一次控制台警告。
    *
    * @default true
    */
-  payloadSanitize?: boolean | {
-    /** 单条上报体的最大 UTF-8 字节数 @default 60000 */
-    maxBytes?: number;
-  };
+  payloadSanitize?: boolean | PayloadSanitizeOptions<Limit>;
+  /** Opt in to one sealed context per selected log. Requires a matching receiver. */
+  payloadCodec?: PayloadCodecPluginOptions | false;
 
   /**
    * 断网续传（配置 upload 时默认开启）
@@ -533,7 +541,14 @@ export interface AemeathInitOptions {
  * logger.info('Hello World');
  * ```
  */
-export function initAemeath(options: AemeathInitOptions = {}): AemeathLogger {
+export function initAemeath(options?: AemeathInitOptions<number | false>): AemeathLogger;
+export function initAemeath(options?: AemeathInitOptions): AemeathLogger;
+export function initAemeath(options: AemeathInitOptions<number | false> = {}): AemeathLogger {
+  // A fallback logger can still be configured. Never change the wire format
+  // or identity policy underneath an uploader already accepting records.
+  const canConfigureDelivery = !globalAemeath?.hasPlugin('upload');
+  const payloadCodec = canConfigureDelivery ? readPayloadCodec(options) : undefined;
+  const deduplication = canConfigureDelivery ? readDeduplication(options) : undefined;
   const requestedOfflinePersistence = options.offlinePersistence;
   if (globalAemeath) {
     // 兼容场景：用户在 initAemeath 之前先调了 getAemeath()（兜底创建了实例）。
@@ -545,18 +560,26 @@ export function initAemeath(options: AemeathInitOptions = {}): AemeathLogger {
     //     （这也让 EarlyErrorCapturePlugin 提示用户的指引「call initAemeath
     //     ({ upload }) afterwards」真正生效。）
     const honored: string[] = [];
-    if (options.beforeSend !== undefined) {
+    if (deduplication && !globalAemeath.hasPlugin('deduplication')) {
+      globalAemeath.use(new DeduplicationPlugin(deduplication));
+      honored.push('deduplication');
+    }
+    const installingCodec = payloadCodec && !globalAemeath.hasPlugin('payload-codec');
+    if (!installingCodec && options.beforeSend !== undefined) {
       const existing = globalAemeath.getPluginInstance('before-send') as BeforeSendPlugin | undefined;
       if (existing && typeof existing.setHook === 'function') {
         existing.setHook(options.beforeSend);
         honored.push('beforeSend');
       }
     }
-    if (options.payloadSanitize === false) {
+    if (installingCodec) {
+      if (installPayloadCodec(globalAemeath, options, payloadCodec)) honored.push('beforeSend');
+      honored.push('payloadCodec', 'payloadSanitize');
+    } else if (!globalAemeath.hasPlugin('payload-codec') && options?.payloadSanitize === false) {
       // getAemeath() 兜底路径会默认装上它，所以"关掉"必须能撤销已装的实例，
       // 否则这个开关对先调过 getAemeath() 的用户永远失效
       if (globalAemeath.uninstall('payload-sanitize')) honored.push('payloadSanitize');
-    } else if (options.payloadSanitize && !globalAemeath.hasPlugin('payload-sanitize')) {
+    } else if (options.payloadSanitize && !globalAemeath.hasPlugin('payload-sanitize') && !globalAemeath.hasPlugin('payload-codec')) {
       globalAemeath.use(
         new PayloadSanitizePlugin(
           typeof options.payloadSanitize === 'object' ? options.payloadSanitize : {},
@@ -671,6 +694,8 @@ export function initAemeath(options: AemeathInitOptions = {}): AemeathLogger {
     routeMatch: options.routeMatch,
   });
 
+  if (payloadCodec) installPayloadCodec(logger, options, payloadCodec);
+
   // 0. Browser API callback wrapping (must be installed BEFORE ErrorCapturePlugin
   //    so that wrapped callbacks report via try-catch first, and the global
   //    handler can skip duplicates via shouldIgnoreOnError())
@@ -696,19 +721,8 @@ export function initAemeath(options: AemeathInitOptions = {}): AemeathLogger {
     );
   }
 
-  // 2. 早期错误捕获
-  //    判定依据：构建插件已注入早期脚本（即 __flushEarlyErrors__ 存在）。
-  //    旧版本曾用 hasEarlyErrors()（length > 0），导致绝大多数无错误的健康加载
-  //    根本不装载本插件 → __LOGGER_INITIALIZED__ 永远不被翻牌 → 早期脚本和
-  //    模块化 ErrorCapturePlugin 双轨捕获 + fallback 定时器到点重复上报。
-  //    详见 v2.2.0-beta.1 early-handoff-bug-report。
-  if (platform.earlyCapture.isInstalled()) {
-    logger.use(
-      new EarlyErrorCapturePlugin(),
-    );
-  }
-
-  // 3. 安全保护
+  // 2. 安全保护
+  if (deduplication) logger.use(new DeduplicationPlugin(deduplication));
   if (options.safeGuard?.enabled !== false) {
     logger.use(
       new SafeGuardPlugin({
@@ -722,7 +736,7 @@ export function initAemeath(options: AemeathInitOptions = {}): AemeathLogger {
     );
   }
 
-  // 4. 上传配置
+  // 3. 上传配置
   if (options.upload) {
     const uploadPlugin = new UploadPlugin({
       onUpload: options.upload,
@@ -735,7 +749,7 @@ export function initAemeath(options: AemeathInitOptions = {}): AemeathLogger {
     });
     logger.use(uploadPlugin);
 
-    // 4b. 断网续传（默认开启，可显式关闭；必须在 UploadPlugin 之后安装）
+    // 3b. 断网续传（默认开启，可显式关闭；必须在 UploadPlugin 之后安装）
     if (offlinePersistenceConfig !== false) {
       logger.use(
         new OfflinePersistencePlugin(offlinePersistenceOptions),
@@ -753,7 +767,7 @@ export function initAemeath(options: AemeathInitOptions = {}): AemeathLogger {
     );
   }
 
-  // 5. 网络请求监控（默认启用）
+  // 4. 网络请求监控（默认启用）
   if (options.network?.enabled !== false) {
     logger.use(
       new NetworkPlugin({
@@ -780,14 +794,14 @@ export function initAemeath(options: AemeathInitOptions = {}): AemeathLogger {
     );
   }
 
-  // 6. 载荷清洗（默认启用，位于所有采集插件之后、beforeSend 之前）
-  if (options.payloadSanitize !== false) {
+  // 5. 载荷清洗（默认启用，位于所有采集插件之后、beforeSend 之前）
+  if (!payloadCodec && options.payloadSanitize !== false) {
     logger.use(
       new PayloadSanitizePlugin(
         typeof options.payloadSanitize === 'object' ? options.payloadSanitize : {},
       ),
     );
-  } else if (typeof console !== 'undefined' && console.warn) {
+  } else if (!payloadCodec && typeof console !== 'undefined' && console.warn) {
     console.warn(
       '[Aemeath] `payloadSanitize` is disabled. Data URLs, Blobs and oversized text will be '
         + 'uploaded and cached as-is, which can break your upload endpoint, truncate database '
@@ -795,13 +809,20 @@ export function initAemeath(options: AemeathInitOptions = {}): AemeathLogger {
     );
   }
 
-  // 7. 全链路最终拦截 / 脱敏（PluginPriority.LATEST，永远在管道末端）
+  // 6. 全链路最终拦截 / 脱敏（PluginPriority.LATEST，永远在管道末端）
   //    即使用户没传 beforeSend，也注入此插件，以便后续运行时通过
   //    setBeforeSend(...) 动态启用。开销极小（无钩子时直接放行）。
-  logger.use(new BeforeSendPlugin({ beforeSend: options.beforeSend }));
+  if (!payloadCodec) logger.use(new BeforeSendPlugin({ beforeSend: options.beforeSend }));
 
+  // install() consumes the HTML buffer synchronously. Publish the configured
+  // logger first so hooks can reenter get/init and even reset it safely.
   globalAemeath = logger;
-  return logger;
+  // Empty and excluded batches must still stop early listeners and fallback.
+  if (platform.earlyCapture.isInstalled()) {
+    logger.use(new EarlyErrorCapturePlugin());
+  }
+  // A hook may have reset and replaced the singleton during handoff.
+  return globalAemeath ?? logger;
 }
 
 /**

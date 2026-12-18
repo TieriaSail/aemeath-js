@@ -11,10 +11,18 @@ const deps: Record<string, string> = {
   '/deps/react.js': join(dirname(require.resolve('react')), 'umd/react.production.min.js'),
   '/deps/react-dom.js': join(dirname(require.resolve('react-dom')), 'umd/react-dom.production.min.js'),
   '/offline-open-contract.mjs': join(root, 'release-tests/offline-open-contract.mjs'),
+  '/payload-delivery-contract.mjs': join(root, 'release-tests/payload-delivery-contract.mjs'),
+  '/candidate/scripts/early-error.js': join(candidate, 'scripts/early-error.js'),
+  '/early-handoff-contract.mjs': join(root, 'release-tests/early-handoff-contract.mjs'),
   '/host-contract.mjs': join(root, 'release-tests/host-contract.mjs'),
 };
-for (const mode of ['native', 'plugin-default', 'singleton-default', 'singleton-dependency-first', 'iife-default', 'reporter-failure']) {
-  test(`packed candidate preserves business startup: ${mode}`, async ({ page }) => {
+for (const mode of ['native', 'plugin-default', 'singleton-default', 'singleton-dependency-first', 'iife-default', 'reporter-failure', 'payload-delivery', 'early-handoff']) {
+  const delivery = mode === 'payload-delivery';
+  const early = mode === 'early-handoff';
+  const title = early ? 'packed early errors reach the configured pipeline and survive restart'
+    : delivery ? 'packed payload delivery survives IndexedDB restart and rollback'
+    : `packed candidate preserves business startup: ${mode}`;
+  test(title, async ({ page }) => {
     const errors: string[] = [];
     const outsideRequests: string[] = [];
     page.on('pageerror', error => errors.push(error.message));
@@ -26,11 +34,20 @@ for (const mode of ['native', 'plugin-default', 'singleton-default', 'singleton-
         return;
       }
       if (url.pathname === '/') {
+        if (delivery) {
+          await route.fulfill({ contentType: 'text/html', body: `<!doctype html><script type="module">
+            import { runPayloadDeliveryContract } from '/payload-delivery-contract.mjs';
+            try { window.releaseResult = await runPayloadDeliveryContract(); }
+            catch (error) { window.releaseFailure = String(error.stack || error); throw error; }
+          </script>` });
+          return;
+        }
         await route.fulfill({ contentType: 'text/html', body: `<!doctype html><div id="app"></div>
           <script type="module">
-            import { runHostContract } from '/host-contract.mjs';
+            import { ${early ? 'runEarlyHandoffContract' : 'runHostContract'} as runContract }
+              from '/${early ? 'early-handoff' : 'host'}-contract.mjs';
             try {
-              window.releaseResult = await runHostContract({ mode: ${JSON.stringify(mode)},
+              window.releaseResult = await runContract({ mode: ${JSON.stringify(mode)},
                 loadScript: src => new Promise((resolve, reject) => {
                   const script = document.createElement('script'); script.src = src;
                   script.onload = resolve; script.onerror = reject; document.head.append(script);
@@ -54,6 +71,14 @@ for (const mode of ['native', 'plugin-default', 'singleton-default', 'singleton-
     expect(errors).toEqual([]);
     expect(outsideRequests).toEqual([]);
     const result = await page.evaluate(() => (window as unknown as { releaseResult: Record<string, unknown> }).releaseResult);
+    if (early) {
+      expect(result).toEqual({ allowed: 1, filtered: 1, recovered: 1, direct: 1 });
+      return;
+    }
+    if (delivery) {
+      expect(result).toEqual({ queued: 2, persisted: 2, replayed: 2, plain: 1, shared: 2, groups: 1 });
+      return;
+    }
     expect(result).toEqual({ mode, mounted: true, clicked: true, storage: true, fetch: true, xhr: true, globalEvents: true, captureControl: true });
   });
 }

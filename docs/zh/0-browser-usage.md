@@ -153,4 +153,7 @@ logger.info('用户操作', { context: { userId: '123', action: 'click' } });
 - [错误捕获](./1-error-capture.md)
 - [早期错误捕获](./2-early-error-capture.md)
 - [上传插件](./4-upload-plugin.md)
+- [可选去重策略](./13-deduplication.md)（目标版本 `2.14.0-beta.0`）。使用对应版本的脚本，在首次 `AemeathJs.init` 时传入 `deduplication`，无需额外 script。
+- 需要[单次回执](./15-submission.md)时，先创建 `const submissions = new AemeathJs.SubmissionPlugin()`，再调用 `logger.use(submissions)`。脚本入口只在启用整包编码时读取 `beforeSend`。
+- [仅关闭大小限制](./10-payload-sanitize.md)（目标版本 `2.14.0-beta.0`）。首次调用 `AemeathJs.init` 时传入 `payloadSanitize: { maxBytes: false }`。直引脚本仍不接受自定义数值上限。
 

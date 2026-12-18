@@ -1,6 +1,8 @@
 # Payload Sanitize
 
-> v2.5.0+ · **Enabled by default** · Keeps every log entry small enough for your endpoint, database and local storage
+> The optional [whole-report codec](./14-payload-codec.md) runs after ordinary `afterLog` and plaintext redaction, before listeners and persistence. With this opt-in, throwing, asynchronous or invalid redaction results block delivery. Otherwise the original fallback remains in effect.
+
+> v2.5.0+ · **Enabled by default** · Cleans attachments and limits entry size. The option to disable only the size limit targets `2.14.0-beta.0`.
 
 ---
 
@@ -148,7 +150,46 @@ initAemeath({ upload, payloadSanitize: false });
 
 | Option     | Type     | Default | Description                             |
 | ---------- | -------- | ------- | --------------------------------------- |
-| `maxBytes` | `number` | `60000` | Max UTF-8 bytes for one upload payload  |
+| `maxBytes` | `number` or `false` | `60000` | UTF-8 byte limit. Use `false` to keep cleaning without the size limit |
+
+### Disable only the size limit
+
+**Existing supported configurations need no changes.** The existing sanitizer supports `maxBytes: false` in `2.14.0-beta.0`.
+No extra dependency is required. Keep the default for routine monitoring. If a backend needs a whole
+report, verify gateway, endpoint, storage and offline queue capacity before opting in.
+
+TypeScript accepts inline `{ maxBytes: false }`. For explicit annotations use `PayloadSanitizeOptions<false>`, `PayloadSanitizePluginOptions<false>` or `AemeathInitOptions<false>`. Wrappers supporting both modes can use `<number | false>`. Omitting the type parameter preserves numeric reads for existing callers.
+
+Older JavaScript callers passing the previously unsupported value `false` for `maxBytes` got the default limit. This value now explicitly disables the limit. Omit the field to keep the default.
+
+| Initial setting | Clean attachments and cycles | Split or reject by size |
+|---|---|---|
+| Omitted, `true` or `{}` | Yes | Default 60,000 B with 256 B reserved, leaving 59,744 B |
+| `{ maxBytes: 30000 }` | Yes | Custom numeric limit |
+| `{ maxBytes: false }` | Yes | Off |
+| `payloadSanitize: false` | Entire plugin off | Off |
+
+Pass the option on the first `initAemeath` call, before `getAemeath()` can create a default instance.
+Keep your upload and redaction settings. Reinitialization leaves an installed policy unchanged.
+For manual assembly use `new PayloadSanitizePlugin({ maxBytes: false })`.
+
+```ts
+import { initAemeath, type AemeathInitOptions } from 'aemeath-js';
+
+export function initWholeReports(options: AemeathInitOptions) {
+  return initAemeath({ ...options, payloadSanitize: { maxBytes: false } });
+}
+```
+
+- The setting covers all levels on the logger. Each cleaned entry keeps its `logId` without added split tags. [Deduplication](./13-deduplication.md) separately controls merging across same-title calls.
+- Long Data URLs, binary values and cycles still become placeholders. The depth limit of 12 and the traversal budget of 50,000 remain in effect. By default, subtrees beyond these limits become placeholders. With explicit whole-record encoding, selected levels reject the affected entry and signal failure. `sanitizeLogEntry(entry, { maxBytes: false })` still checks serialization and returns the actual UTF-8 byte count of the cleaned JSON.
+- Size alone cannot trigger `payload:split`, `payload:rejected` or `payload-too-large`. If cleaning cannot produce a serializable entry, the plugin drops it with `no-retry` via `upload:drop` and the configured uploader's `onDrop`. Diagnostics use a placeholder message and omit the original body.
+- Custom plugins should return a plain `LogEntry`. In clean-only mode, an unreadable envelope or a callable top-level `toJSON` triggers the same rejection, preventing a serializer from restoring removed data. Nested fields may still use `toJSON`. Its output is sanitized.
+- `beforeSend` can still redact or filter. This option adds no compression and leaves queue and storage quotas unchanged. Measure the full request with its wrapper and upload metadata. Monitor HTTP 413 responses, pending deliveries and storage drops.
+- npm and miniprogram entries support numeric limits and `false`. The [standalone browser bundle](./0-browser-usage.md) accepts booleans or `{ maxBytes: false }` in `AemeathJs.init`. Previously unsupported numeric limits remain ignored there.
+
+Older npm clients using `Number.MAX_SAFE_INTEGER` as a workaround can switch to explicit `false` after upgrading.
+Zero, `Infinity`, values below 1024 and the string `'false'` fall back to the default. Remove the option at the next startup to restore the default. Existing queued or cached entries are not split retroactively.
 
 ### Why 60000
 
@@ -160,9 +201,9 @@ Note the unit is **UTF-8 bytes of the serialized payload**, not characters: a CJ
 character is 3 bytes, an emoji is 4. 60000 bytes is roughly 20000 CJK characters
 or 60000 ASCII characters.
 
-If your backend uses `MEDIUMTEXT` (16MB) or MongoDB, raise it freely.
+Even with larger database columns, check the gateway, upload callback and client storage limits first.
 
-### What disabling means
+### Disabling the entire plugin
 
 ```
 [Aemeath] `payloadSanitize` is disabled. Data URLs, Blobs and oversized text will be
@@ -234,8 +275,8 @@ produce twelve requests.
 This is inherent — the bytes have to reach your backend somehow — but it only
 applies to logs that actually exceed `maxBytes`. If you are seeing sustained
 splitting, the fix is upstream: stop attaching large payloads to logs, or raise
-`maxBytes` if your storage can take it. Identical logs that both split are still
-deduplicated as whole groups, so a repeated error does not multiply.
+`maxBytes` if your storage can take it. Default content merging may combine matching split groups.
+For independent reports, check the [deduplication policy](./13-deduplication.md).
 
 ---
 

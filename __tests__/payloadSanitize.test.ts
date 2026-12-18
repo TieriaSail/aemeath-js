@@ -1,7 +1,11 @@
 /**
  * PayloadSanitize —— 载荷清洗（占位 / 拒绝 / 拆分）
  */
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, expectTypeOf, vi, beforeEach, afterEach } from 'vitest';
+import type { AemeathInitOptions, initAemeath } from '../src/singleton';
+import type { AemeathInitOptions as MiniOptions, initAemeath as initMini } from '../src/miniprogram';
+import type { PayloadSanitizeOptions } from '../src/utils/payloadSanitize';
+import type { PayloadSanitizePluginOptions } from '../src/plugins/PayloadSanitizePlugin';
 import { AemeathLogger } from '../src/core/Logger';
 import { PayloadSanitizePlugin } from '../src/plugins/PayloadSanitizePlugin';
 import { UploadPlugin } from '../src/plugins/UploadPlugin';
@@ -17,6 +21,23 @@ function makeEntry(overrides: Partial<LogEntry> = {}): LogEntry {
     ...overrides,
   };
 }
+
+it('keeps numeric reads for existing types and inferred parameters while accepting explicit opt-in', () => {
+  type Numeric = number | undefined;
+  type LimitOf<T extends AemeathInitOptions | MiniOptions> = Exclude<T['payloadSanitize'], boolean | undefined>['maxBytes'];
+  expectTypeOf<PayloadSanitizeOptions['maxBytes']>().toEqualTypeOf<Numeric>();
+  expectTypeOf<PayloadSanitizePluginOptions['maxBytes']>().toEqualTypeOf<Numeric>();
+  expectTypeOf<LimitOf<NonNullable<Parameters<typeof initAemeath>[0]>>>().toEqualTypeOf<Numeric>();
+  expectTypeOf<LimitOf<Parameters<typeof initMini>[0]>>().toEqualTypeOf<Numeric>();
+  expectTypeOf<NonNullable<Parameters<typeof sanitizeLogEntry>[1]>['maxBytes']>().toEqualTypeOf<Numeric>();
+  expectTypeOf<NonNullable<ConstructorParameters<typeof PayloadSanitizePlugin>[0]>['maxBytes']>().toEqualTypeOf<Numeric>();
+  const optIn: PayloadSanitizeOptions<false> = { maxBytes: false };
+  const settings: AemeathInitOptions<false> = { payloadSanitize: optIn };
+  expectTypeOf<typeof initAemeath>().toBeCallableWith(settings);
+  expectTypeOf<typeof initMini>().toBeCallableWith({ platform: {} as MiniOptions['platform'], payloadSanitize: optIn });
+  expect(new PayloadSanitizePlugin(optIn).isCleanOnly()).toBe(true);
+  expect(sanitizeLogEntry(makeEntry(), optIn).status).toBe('ok');
+});
 
 describe('utf8Bytes', () => {
   it('ASCII 每字符 1 字节', () => {

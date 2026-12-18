@@ -29,3 +29,10 @@ changing runtime instrumentation, tests, CI, packaging or publishing.
   Report precisely which validations ran and which remain pending.
 - Keep incident evidence and the user's three project-external archives current;
   do not overwrite incident history with a later green result.
+
+## Public SDK boundary
+
+- Translate consumer feedback into reusable SDK contracts. Keep application
+  names, private protocols, real endpoints, identifiers and recognizable
+  data shapes out of source, comments, tests, fixtures, examples and docs.
+  Use synthetic data and check the packed output as well as the source tree.

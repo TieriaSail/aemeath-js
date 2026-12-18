@@ -152,11 +152,41 @@ logger.updateContext('userId', '67890');
 | **ErrorCapturePlugin** | Capture global errors | ~3KB | Recommended |
 | **EarlyErrorCapturePlugin** | Errors before React/Vue mount | +3KB | Optional |
 | **UploadPlugin** | Upload to server | +5KB | Optional |
+| **DeduplicationPlugin** | Separate same-title events ([setup](./docs/en/13-deduplication.md)) | — | Optional, off by default |
+| **SubmissionPlugin** | [Per-call admission, persistence and delivery](./docs/en/15-submission.md) | — | Optional, requires upload |
 | **SourceMap Parser** | Parse obfuscated stacks | +6KB | Optional |
 | **PerformancePlugin** | 🌐🧪 Web Vitals monitoring — **browser only**, experimental ([learn more](./docs/en/6-performance-monitoring.md)) | +4KB | Optional |
 | **SafeGuardPlugin** | Prevent logger crashes | +3KB | Recommended for production |
 | **PayloadSanitizePlugin** | Data URL / oversized payload handling ([docs](./docs/en/10-payload-sanitize.md)) | +2KB | **On by default** |
+| **PayloadCodecPlugin** | [Whole-report compression and decoding](./docs/en/14-payload-codec.md) | — | Optional, off by default |
 | **OfflinePersistencePlugin** | Persist offline, replay online ([docs](./docs/en/11-offline-persistence.md)) | +4KB | Optional |
+
+### How can I keep attachment cleaning and send whole entries?
+
+Keep the default limit unless your gateway and storage can handle whole reports. To opt in on first initialization,
+set [`payloadSanitize: { maxBytes: false }`](./docs/en/10-payload-sanitize.md) in the `2.10.0-beta.0` target.
+It applies to all levels without an extra plugin. Top-level `payloadSanitize: false` disables attachment cleaning too.
+
+Only [enable whole-report compression](./docs/en/14-payload-codec.md) once the receiver supports `whole-v1`. No extra npm package is required. Select `logId` for levels that carry independent same-title reports.
+
+### Do I need a deduplication plugin?
+
+Skip it for general monitoring or a drop-in upgrade. The `2.9.0-beta.0` target includes the plugin in the SDK. No extra npm package is required.
+If each `track` call needs its own delivery, pass the policy on **first** initialization and keep your existing upload and privacy settings.
+
+```ts
+import { initAemeath, type AemeathInitOptions } from 'aemeath-js';
+
+export function initBusinessLogs(options: AemeathInitOptions) {
+  return initAemeath({
+    ...options,
+    deduplication: { strategy: 'logId', levels: ['track'] },
+  });
+}
+```
+
+Add `info` only if it also carries independent reports. Selected levels skip content merging, so traffic can increase.
+Omitting `levels` selects every level, including errors. See [manual setup, verification and rollback](./docs/en/13-deduplication.md).
 
 **On-demand loading examples:**
 

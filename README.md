@@ -114,7 +114,14 @@ logger.updateContext('userId', '67890');
 | `NetworkPlugin` | ✅ Enabled | `network: { enabled: false }` |
 | `UploadPlugin` | When `upload` is provided | Don't pass `upload` |
 | `OfflinePersistencePlugin` | When `upload` is provided | `offlinePersistence: false` |
+| `PayloadSanitizePlugin` | Cleans attachments with a 60,000-byte limit by default | `payloadSanitize: false` disables all cleaning |
+| `BeforeSendPlugin` | Installed by default. Runs your hook only when supplied | Omit the callback |
 | `EarlyErrorCapturePlugin` | When build plugin is configured | — |
+
+**Upgrades require no additional plugin.** The policy and [whole-report codec](./docs/en/14-payload-codec.md) are off by default. The root entry excludes gzip. Omit `deduplication` to keep content merging. To count same-title events separately, set
+`deduplication: { strategy: 'logId', levels: ['track'] }` on first initialization. See [installation and selection](./docs/en/13-deduplication.md) for the `2.14.0-beta.0` target.
+When identical submissions need just one acknowledgment, consider [`custom` and per-call receipts](./docs/en/13-deduplication.md#sharing-one-pending-upload).
+Install [SubmissionPlugin](./docs/en/15-submission.md) to observe filtering, admission, persistence and delivery per call. For shared group totals alone, use `delivery:group`.
 
 > 💡 **Need more capabilities?** You can still `.use()` additional plugins on the singleton at any time. Duplicate `.use()` calls are safely ignored — if a plugin is already installed, it won't be added again.
 
@@ -150,11 +157,14 @@ All plugins are optional. Only import what you need — unused plugins are tree-
 | `ErrorCapturePlugin` | Auto-capture global errors, unhandled rejections, resource failures | ~3KB |
 | `EarlyErrorCapturePlugin` | Capture errors before React/Vue mounts (requires build plugin) | ~3KB |
 | `UploadPlugin` | Upload logs with priority queue, retry, and local cache | ~5KB |
+| `DeduplicationPlugin` | Optional per-level independent or shared delivery ([setup](./docs/en/13-deduplication.md)) | — |
+| `SubmissionPlugin` | Optional per-call tickets. Requires an upload plugin | — |
 | `PerformancePlugin` | 🌐🧪 Web Vitals performance monitoring — **browser only** ([learn more](./docs/en/6-performance-monitoring.md)) | ~4KB |
 | `NetworkPlugin` | Monitor fetch/XHR requests (errors, slow requests) | ~3KB |
 | `SafeGuardPlugin` | Rate limiting, recursion guard, error budget | ~3KB |
 | `BeforeSendPlugin` | 🛡️ End-of-pipeline interceptor for redaction / filtering ([docs](./docs/en/9-before-send.md)) | <1KB |
-| `PayloadSanitizePlugin` | 🧼 **On by default** — Data URL / Blob placeholders, oversized payload split ([docs](./docs/en/10-payload-sanitize.md)) | ~2KB |
+| `PayloadSanitizePlugin` | 🧼 **On by default**. Cleans attachments and splits large entries. [Disable only the size limit](./docs/en/10-payload-sanitize.md) | ~2KB |
+| `PayloadCodecPlugin` | Optional, off by default. Enable [whole-report compression](./docs/en/14-payload-codec.md) after receiver support | — |
 | `CrashDetectionPlugin` | Explicit browser worker recovery of suspected previous-page termination ([docs](./docs/en/12-crash-detection.md)); optional subpath only | Separate worker |
 | `OfflinePersistencePlugin` | 📴 Persist logs offline (IndexedDB), replay when back online ([docs](./docs/en/11-offline-persistence.md)) | ~4KB |
 
@@ -421,6 +431,9 @@ logger.use(new MyPlugin());
 | **[`beforeSend` Hook](./docs/en/9-before-send.md)** | 🛡️ End-of-pipeline interceptor for redaction / filtering |
 | **[Payload Sanitize](./docs/en/10-payload-sanitize.md)** | 🧼 Data URL / Blob placeholders, oversized payload split |
 | **[Offline Persistence](./docs/en/11-offline-persistence.md)** | 📴 Persist logs offline, replay when back online |
+| **[Deduplication](./docs/en/13-deduplication.md)** | Choose, install and verify a policy for same-title samples |
+| **[Whole-report compression](./docs/en/14-payload-codec.md)** | Setup, [splitting and reassembly](./docs/en/14-payload-codec.md#splitting-after-compression), standalone decoding and rollback |
+| **[Submission tickets](./docs/en/15-submission.md)** | Per-call outcomes, observation deadlines, retries and group totals |
 | **[Browser Usage](./docs/en/0-browser-usage.md)** | Script tag usage (no build tools) |
 
 > 📖 中文文档：[查看中文 README](./README.zh_CN.md) | [快速开始](./QUICK_START.zh_CN.md) | [模块文档](./docs/zh/)

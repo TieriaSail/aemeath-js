@@ -1,3 +1,5 @@
+import { FINALIZER, type FinalizerHost } from '../core/finalization';
+import { isSubmitting } from '../core/submission';
 import { rejectObservation } from '../core/observation';
 import { ignoreAsyncResult } from '../utils/ignoreAsyncResult';
 /**
@@ -6,7 +8,7 @@ import { ignoreAsyncResult } from '../utils/ignoreAsyncResult';
  * 设计原则：
  * 1. 复用插件机制（不污染 Logger 核心）
  * 2. 通过 priority: LATEST 确保在所有其他插件 afterLog 之后执行
- * 3. 用户钩子内的异常**静默吞掉**，永远不阻塞主管道
+ * 3. 默认在用户钩子异常时放行，启用终态转换或使用单次回执时拒绝本条日志
  * 4. 支持运行时动态切换钩子（setHook / clearHook）
  *
  * 主要使用场景：
@@ -48,6 +50,7 @@ export class BeforeSendPlugin implements AemeathPlugin {
   readonly priority: number = PluginPriority.LATEST;
   readonly description = '全链路日志最终拦截（隐私脱敏 / 过滤 / 字段补充）';
 
+  private host?: AemeathInterface & FinalizerHost;
   private hook: BeforeSendHook | null;
   private debug: boolean;
 
@@ -56,11 +59,12 @@ export class BeforeSendPlugin implements AemeathPlugin {
     this.debug = options.debug ?? false;
   }
 
-  install(_logger: AemeathInterface): void {
-    // 无需在 install 时做任何事；钩子通过 afterLog 生效
+  install(logger: AemeathInterface): void {
+    this.host = logger;
   }
 
   uninstall(_logger: AemeathInterface): void {
+    this.host = undefined;
     this.hook = null;
   }
 
@@ -101,9 +105,11 @@ export class BeforeSendPlugin implements AemeathPlugin {
    * - 钩子返回 null → 拦截（返回 false 让 Logger 跳过 listener）
    * - 钩子返回 LogEntry → 使用新 entry
    * - 钩子返回 undefined / void → 原样返回
-   * - 钩子抛出异常 → 静默吞掉，原样返回（永不阻塞主管道）
+   * - 异常或非法返回值 → 默认放行，终态转换或单次回执模式拒绝本条日志
    */
   afterLog(entry: LogEntry): AfterLogResult {
+    // Snapshot before application code can uninstall a plugin reentrantly.
+    const strict = !!this.host?.[FINALIZER] || isSubmitting(this.host);
     const hook = this.hook;
     if (!hook) return entry;
 
@@ -111,6 +117,7 @@ export class BeforeSendPlugin implements AemeathPlugin {
     try {
       result = hook(entry);
     } catch (err) {
+      if (strict) throw new Error('Invalid beforeSend result');
       rejectObservation();
       if (this.debug && typeof console !== 'undefined' && console.warn) {
         try {
@@ -127,6 +134,7 @@ export class BeforeSendPlugin implements AemeathPlugin {
 
     // async (entry) => ... 会返回 Promise，主管道不 await，必须明确拒绝并提示
     if (ignoreAsyncResult(result)) {
+      if (strict) throw new Error('Invalid beforeSend result');
       rejectObservation();
       if (typeof console !== 'undefined' && console.warn) {
         try {
@@ -146,6 +154,7 @@ export class BeforeSendPlugin implements AemeathPlugin {
       || typeof (result as LogEntry).logId !== 'string'
       || typeof (result as LogEntry).level !== 'string'
     ) {
+      if (strict) throw new Error('Invalid beforeSend result');
       rejectObservation();
       // 与 async/thenable 一样：形态错误在任意环境都 warn，避免生产误以为脱敏已生效
       if (typeof console !== 'undefined' && console.warn) {

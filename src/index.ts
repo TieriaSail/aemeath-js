@@ -29,6 +29,10 @@ export type {
   PluginMetadata,
   AemeathInterface,
   AemeathEventMap,
+  DeliveryReceipt,
+  DeliveryGroup,
+  DeduplicationDecision,
+  DeduplicationStats,
   BundleConfig,
   ContextUpdater,
   ContextValue,
@@ -74,6 +78,10 @@ export type {
 } from './plugins/UploadPlugin';
 
 // ==================== 载荷清洗（默认启用） ====================
+export type { PayloadChunk, PayloadSplitOptions } from './payload-codec/chunks';
+export { PayloadCodecPlugin } from './plugins/PayloadCodecPlugin';
+export type { PayloadCodecPluginOptions } from './plugins/PayloadCodecPlugin';
+export type { PayloadCodec, PayloadEnvelope } from './payload-codec/protocol';
 export { PayloadSanitizePlugin } from './plugins/PayloadSanitizePlugin';
 export type {
   PayloadSanitizePluginOptions,
@@ -102,6 +110,12 @@ export type {
 // ==================== 可选插件 ====================
 export { PerformancePlugin } from './plugins/PerformancePlugin';
 export type { PerformancePluginOptions, WebVitalsOptions } from './plugins/PerformancePlugin';
+
+export { SubmissionPlugin } from './plugins/SubmissionPlugin';
+export type { SubmissionOptions, SubmissionTicket, SubmissionSnapshot, SubmissionLevel } from './plugins/SubmissionPlugin';
+
+export { DeduplicationPlugin } from './plugins/DeduplicationPlugin';
+export type { DeduplicationOptions } from './plugins/DeduplicationPlugin';
 
 export { SafeGuardPlugin } from './plugins/SafeGuardPlugin';
 export type {

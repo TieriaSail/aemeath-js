@@ -1,5 +1,5 @@
 /**
- * 模块3：早期错误捕获 - 构建插件配置
+ * 模块2：早期错误捕获 - 构建插件配置
  *
  * 在构建时自动注入早期错误监控脚本
  */
@@ -71,28 +71,9 @@ export default defineConfig({
   plugins: [
     ameathEarlyErrorPlugin({
       enabled: process.env.NODE_ENV === 'production',
-      fallbackEndpoint: 'https://example.com/api/error/log/add',
+      fallbackEndpoint: '/api/logs/early',
       fallbackTimeout: 10000,
       fallbackTransport: 'xhr',
-      fallbackHeaders: {
-        'X-App-Name': 'my-app',
-        'X-Log-Source': 'early-error',
-      },
-      // 自定义 payload 格式（适配现有后端接口）
-      formatPayload: function(errors, meta) {
-        return errors.map(function(e) {
-          return {
-            timestamp: e.timestamp,
-            content: JSON.stringify({
-              level: 'error',
-              message: e.message,
-              error: e.stack ? { stack: e.stack } : null,
-              tags: { errorType: e.type },
-              context: { device: meta },
-            }),
-          };
-        });
-      },
     })
   ]
 });
@@ -100,59 +81,22 @@ export default defineConfig({
 
 // ==================== 运行时配置 ====================
 
-// src/utils/logger.ts
-import { AemeathLogger } from 'aemeath-js';
-import { EarlyErrorCapturePlugin } from 'aemeath-js';
+import { initAemeath, classifyHttpUploadResponse } from 'aemeath-js';
 
-const logger = new AemeathLogger();
-
-// 添加运行时插件（提取早期错误）
-logger.use(
-  new EarlyErrorCapturePlugin({
-    enabled: true,
-  }),
-);
+// 在首次调用 getAemeath() 之前初始化。已注入脚本时，单例自动接管早期错误。
+const logger = initAemeath({
+  upload: async log => {
+    const response = await fetch('/api/logs', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(log),
+    });
+    return classifyHttpUploadResponse(response.status, response.headers.get('Retry-After'));
+  },
+});
 
 export default logger;
 
-// ==================== 工作流程 ====================
-
-/*
-1. 构建时：
-   - 构建插件在 HTML 的 <head> 中注入监控脚本
-   - 监控脚本在页面加载第一时间开始监控
-   - 捕获的错误暂存在 window.__EARLY_ERRORS__
-
-2. 运行时：
-   - React/Vue 挂载后，Logger 初始化
-   - EarlyErrorCapturePlugin 提取 window.__EARLY_ERRORS__
-   - 统一上报到服务器
-
-3. 保底机制：
-   - 如果 Logger 10秒内没有初始化
-   - 早期错误会通过 fallbackEndpoint 上报
-   - 确保错误不丢失
-*/
-
-// ==================== fallbackEndpoint 后端示例 ====================
-
-/*
-// Node.js + Express
-app.post('/api/logs/early', (req, res) => {
-  const { errors, device, type, timestamp } = req.body;
-  
-  // 保存早期错误
-  console.log('Early errors:', errors);
-  console.log('Device info:', device);
-  
-  // 可以发送告警
-  if (errors.some(e => e.type === 'resource')) {
-    sendAlert('Resource loading failed!');
-  }
-  
-  res.json({ success: true });
-});
-*/
-
-console.log('✅ Build plugin configuration ready!');
-console.log('📝 See comments above for configuration examples');
+// 启动成功时，早期错误与普通日志共用上面的上传回调。
+// 若选用带兜底的构建配置且主包未启动，脚本会在超时后尝试独立发送。
+// 兜底请求使用早期脚本的格式，详见 docs/zh/2-early-error-capture.md。

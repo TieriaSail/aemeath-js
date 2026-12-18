@@ -38,6 +38,8 @@ const {
 
   ErrorCapturePlugin,
   UploadPlugin,
+  DeduplicationPlugin,
+  SubmissionPlugin,
   SafeGuardPlugin,
   NetworkPlugin,
 
@@ -54,6 +56,12 @@ const {
   ErrorCategory,
 } = require('aemeath-js');
 ```
+
+目标版本 `2.14.0-beta.0` 可在首次 `initAemeath` 时配置 [`deduplication`](./13-deduplication.md)。
+需要[单次回执](./15-submission.md)时，将 `SubmissionPlugin` 实例安装在已配置上传的同一 logger 上。
+保留小程序的 `platform` 和 `upload`，无需另装依赖。升级后请重新构建 npm。
+
+目标版本 `2.14.0-beta.0` 支持 [`payloadSanitize: { maxBytes: false }`](./10-payload-sanitize.md)。只关闭按体积拆分和拒收，小程序存储配额仍生效。
 
 ### 故意排除的 API（小程序环境无意义）
 

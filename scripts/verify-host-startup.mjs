@@ -7,13 +7,15 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { JSDOM } from 'jsdom';
 import { IDBFactory, IDBKeyRange } from 'fake-indexeddb';
 import { runOfflineOpenContract } from '../release-tests/offline-open-contract.mjs';
+import { runPayloadDeliveryContract } from '../release-tests/payload-delivery-contract.mjs';
+import { runEarlyHandoffContract } from '../release-tests/early-handoff-contract.mjs';
 import { runHostContract } from '../release-tests/host-contract.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const mode = process.argv[2];
 const candidate = join(root, '.release-candidate/package');
 if (!mode) {
-  for (const profile of ['native', 'plugin-default', 'singleton-default', 'singleton-dependency-first', 'iife-default', 'reporter-failure']) {
+  for (const profile of ['native', 'plugin-default', 'singleton-default', 'singleton-dependency-first', 'iife-default', 'reporter-failure', 'early-js', 'early-cjs']) {
     const child = spawnSync(process.execPath, [fileURLToPath(import.meta.url), profile], {
       cwd: root, encoding: 'utf8', timeout: 30_000,
     });
@@ -54,23 +56,40 @@ if (!mode) {
     this.onload?.(new w.Event('load'));
   };
   try {
-    const result = await runHostContract({ mode: mode === 'disabled-hook-control' ? 'plugin-default' : mode,
-      loadModule: async ref => {
-        const exports = await import(pathToFileURL(deps[ref] || join(candidate, ref.slice('/candidate/'.length))));
-        if (mode === 'disabled-hook-control' && exports.BrowserApiErrorsPlugin) {
-          return { ...exports, BrowserApiErrorsPlugin: class extends exports.BrowserApiErrorsPlugin {
-            constructor() { super({ eventTarget: false }); }
-          } };
+    if (mode === 'early-js' || mode === 'early-cjs') {
+      Object.defineProperty(globalThis, 'localStorage', { value: w.localStorage, configurable: true });
+      const result = await runEarlyHandoffContract({
+        format: mode.slice(6),
+        loadModule: ref => import(pathToFileURL(join(candidate, ref.slice('/candidate/'.length)))),
+        loadScript: async ref => w.eval(readFileSync(join(candidate, ref.slice('/candidate/'.length)), 'utf8')),
+      });
+      assert.deepEqual(result, { allowed: 1, filtered: 1, recovered: 1, direct: 1 });
+      console.log('Packed ' + mode, result);
+    } else {
+      const result = await runHostContract({ mode: mode === 'disabled-hook-control' ? 'plugin-default' : mode,
+        loadModule: async ref => {
+          const exports = await import(pathToFileURL(deps[ref] || join(candidate, ref.slice('/candidate/'.length))));
+          if (mode === 'disabled-hook-control' && exports.BrowserApiErrorsPlugin) {
+            return { ...exports, BrowserApiErrorsPlugin: class extends exports.BrowserApiErrorsPlugin {
+              constructor() { super({ eventTarget: false }); }
+            } };
+          }
+          return exports;
+        },
+        loadScript: async ref => w.eval(readFileSync(deps[ref] || join(candidate, ref.slice('/candidate/'.length)), 'utf8')),
+      });
+      if (mode === 'plugin-default') {
+        const result = await runOfflineOpenContract({ format: 'cjs', loadModule: ref =>
+          import(pathToFileURL(join(candidate, ref.slice('/candidate/'.length)))) });
+        console.log(`Packed CJS offline open: ${JSON.stringify(result)}`);
+        for (const format of ['js', 'cjs']) {
+          const receipts = await runPayloadDeliveryContract({ format, loadModule: ref =>
+            import(pathToFileURL(join(candidate, ref.slice('/candidate/'.length)))) });
+          assert.deepEqual(receipts, { queued: 2, persisted: 2, replayed: 2, plain: 1, shared: 2, groups: 1 });
+          console.log(`Packed ${format} delivery and rollback: ${JSON.stringify(receipts)}`);
         }
-        return exports;
-      },
-      loadScript: async ref => w.eval(readFileSync(deps[ref] || join(candidate, ref.slice('/candidate/'.length)), 'utf8')),
-    });
-    if (mode === 'plugin-default') {
-      const result = await runOfflineOpenContract({ format: 'cjs', loadModule: ref =>
-        import(pathToFileURL(join(candidate, ref.slice('/candidate/'.length)))) });
-      console.log(`Packed CJS offline open: ${JSON.stringify(result)}`);
+      }
+      console.log(`Packed host startup ${mode}: ${JSON.stringify(result)}`);
     }
-    console.log(`Packed host startup ${mode}: ${JSON.stringify(result)}`);
   } finally { w.close(); }
 }

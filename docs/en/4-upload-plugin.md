@@ -1,5 +1,7 @@
 # UploadPlugin - Log Upload Plugin
 
+> See [optional submission tickets](./15-submission.md) to distinguish filtering, admission, persistence and complete delivery for one call.
+
 > Fully customizable callback-based upload, simple and flexible
 
 > 💡 **Privacy tip**: UploadPlugin has no built-in redaction. To filter / strip sensitive fields per entry, use the [`beforeSend` hook](./9-before-send.md) (v2.4.0+), which runs **before** UploadPlugin receives the entry.
@@ -10,6 +12,53 @@
 > diagnostics, never deduplication.
 
 ---
+
+## Deduplication by delivery ID
+
+> Target version `2.14.0-beta.0`. Upgrading leaves the standalone plugin uninstalled. [Choose a policy and verify your setup](./13-deduplication.md).
+
+Independent events and application-defined report parts can have the same title.
+The default `content` strategy compares level, message and error identity. It ignores
+the business payload and `tags.dedupKey`. Even distinct SDK split groups with matching
+headers and part counts can merge. Select the levels that need independent delivery
+when initializing the logger.
+
+```ts
+import { initAemeath, type AemeathInitOptions } from 'aemeath-js';
+
+export function initReportLogs(options: AemeathInitOptions) {
+  return initAemeath({
+    ...options,
+    deduplication: { strategy: 'logId', levels: ['track', 'info'] },
+  });
+}
+```
+
+- Omit `levels` to select every level. An empty list selects none. Other levels
+  keep their existing behavior. SafeGuard uses the level before entry creation.
+  Upload uses the level after filtering. Include both if a plugin changes levels.
+- SafeGuard still tracks rates, warns, prevents recursion and enforces the circuit
+  breaker. It skips high-frequency content merging for selected calls. Upload keeps
+  distinct IDs. Requeuing a pending ID retains its original owner and outcome events.
+  A single matching SDK fragment exempts the entire group from content merging.
+- Plugins snapshot the configuration. Admission fixes the selection for each entry.
+  The upload cache preserves that selection across reloads in this version. Older
+  unmarked cache entries use legacy rules. Replay and evidence exemptions still apply.
+  Repeating `initAemeath` leaves a live uploader unchanged. Setting the policy before
+  a later `setUpload` also works.
+- For manual assembly, use `logger.use(new DeduplicationPlugin(options))` or
+  `new UploadPlugin({ onUpload, deduplication: options })`. Both cover SafeGuard on
+  the same logger. The standalone plugin takes precedence. Removing it affects future
+  admissions only.
+
+Expect more traffic and queue pressure. Capacity, filtering, splitting, retry and
+storage limits still apply. Separate logger calls normally create separate IDs.
+Applications that resubmit a report need a stable business ID, part coordinates and
+server acknowledgments. Each request attempt gets its own `requestId`.
+
+For calls that can share one acknowledgment, see [`custom` and per-call receipts](./13-deduplication.md#sharing-one-pending-upload). Pending counts still reflect physical deliveries.
+
+With [post-compression splitting](./14-payload-codec.md#splitting-after-compression), one queue entry makes several sequential upload calls per attempt. Return the receiver-confirmed `completedGroup` with the last successful response.
 
 ## 📦 Core Features
 
@@ -388,7 +437,7 @@ getAemeath().on('upload:drop', ({ log, reason }) => { /* ... */ });
 
 | Reason              | When it happens                                                    |
 | ------------------- | ------------------------------------------------------------------ |
-| `no-retry`          | Server explicitly said don't retry (`shouldRetry: false`)           |
+| `no-retry` | Explicitly terminal failure or an unserializable entry in [clean-only mode](./10-payload-sanitize.md) |
 | `max-retries`       | `offlinePolicy: 'legacy'` only: retry budget exhausted              |
 | `queue-overflow`    | Queue exceeded `maxSize`, lowest-priority entry evicted             |
 | `cache-expired`     | Cached entry older than `cache.ttl`                                 |
@@ -674,7 +723,7 @@ See `examples/5-upload-plugin/` directory for complete examples:
 Logs with `error.evidence.schemaVersion = 1` preserve independent observations and bypass upload
 message/stack deduplication. `occurrenceId` identifies an observation; `errorObjectId` links a runtime
 object. Neither replaces the reliable delivery `logId`. Retries/replay retain the original logId
-and evidence. Other logs retain existing deduplication; SafeGuard and payload split/reject policies
+and evidence. Other logs follow the selected strategy. SafeGuard and payload split/reject policies
 still apply. Redact new fields through beforeSend.
 
 Split logs are evaluated as a whole `splitId` group: if any fragment carries error evidence or a
