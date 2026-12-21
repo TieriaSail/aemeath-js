@@ -9,72 +9,24 @@
  * - Cleans up event listeners on error/timeout/loadend to avoid leaks.
  */
 
-import type { NetworkEvent, NetworkHandler, InstrumentOptions, Unsubscribe, NetworkErrorType, NetworkErrorDetail } from './types';
+import type {
+  NetworkHandler,
+  InstrumentOptions,
+  Unsubscribe,
+  NetworkErrorType,
+  NetworkErrorDetail,
+} from './types';
 import { safeParseJSON, extractBusinessInfo, captureRequestBody } from './helpers';
+import { readMethod, wrapMethod, plainNetworkInput, pendingXHRListeners } from '../utils/networkHooks';
 import { shouldIgnoreNetworkCapture } from '../utils/ignoreNetworkCapture';
 
-// ---------------------------------------------------------------------------
-// Internal per-request metadata stored on each XHR instance
-// ---------------------------------------------------------------------------
+import { deliver, responseLimit, selectTargets, type Subscriber } from './subscribers';
 
-const XHR_INFO_KEY = Symbol('aemeath.xhrInfo');
-
-interface XHRInfo {
-  method: string;
-  url: string;
-  startTime: number;
-  requestBody: unknown;
-}
-
-// ---------------------------------------------------------------------------
-// Singleton state
-// ---------------------------------------------------------------------------
-
-interface Subscriber {
-  handler: NetworkHandler;
-  options: InstrumentOptions;
-}
-
+const pending = pendingXHRListeners();
 let subscribers: Subscriber[] = [];
-let originalOpen: typeof XMLHttpRequest.prototype.open | null = null;
-let originalSend: typeof XMLHttpRequest.prototype.send | null = null;
+let restoreXHR: Unsubscribe | undefined;
 let patchedOpen: typeof XMLHttpRequest.prototype.open | null = null;
 let patchedSend: typeof XMLHttpRequest.prototype.send | null = null;
-
-/**
- * Notify only subscribers whose `shouldCapture` matches the event URL.
- */
-function notifyFiltered(url: string, event: NetworkEvent): void {
-  for (const sub of subscribers) {
-    try {
-      if (sub.options.shouldCapture(url)) {
-        sub.handler(event);
-      }
-    } catch {
-      // subscriber errors must not break XHR flow
-    }
-  }
-}
-
-function shouldAnyCaptureUrl(url: string): boolean {
-  return subscribers.some((s) => s.options.shouldCapture(url));
-}
-
-function shouldAnyCaptureRequestBody(): boolean {
-  return subscribers.some((s) => s.options.captureRequestBody);
-}
-
-function shouldAnyCaptureResponseBody(): boolean {
-  return subscribers.some((s) => s.options.captureResponseBody);
-}
-
-function getMaxResponseBodySize(): number {
-  let max = 0;
-  for (const sub of subscribers) {
-    if (sub.options.maxResponseBodySize > max) max = sub.options.maxResponseBodySize;
-  }
-  return max;
-}
 
 // ---------------------------------------------------------------------------
 // Patch logic
@@ -82,91 +34,124 @@ function getMaxResponseBodySize(): number {
 
 function installPatch(): boolean {
   if (typeof window === 'undefined' || typeof XMLHttpRequest === 'undefined') return false;
-  if (originalOpen != null) return true;
+  if (restoreXHR) return true;
+  const proto = XMLHttpRequest.prototype;
+  const savedOpen = readMethod(proto, 'open');
+  const savedSend = readMethod(proto, 'send');
+  if (!savedOpen || !savedSend) return false;
 
-  originalOpen = XMLHttpRequest.prototype.open;
-  originalSend = XMLHttpRequest.prototype.send;
-  const savedOpen = originalOpen;
-  const savedSend = originalSend;
-
-  XMLHttpRequest.prototype.open = function aemeathXHROpen(
+  const opened = new WeakMap<
+    XMLHttpRequest,
+    { method: string; url: string; cleanup?: () => void }
+  >();
+  const nextOpen: typeof proto.open = function aemeathXHROpen(
     this: XMLHttpRequest,
     method: string,
     url: string | URL,
   ): void {
-    (this as any)[XHR_INFO_KEY] = {
-      method: method.toUpperCase(),
-      url: typeof url === 'string' ? url : url.href,
-      startTime: 0,
-      requestBody: undefined,
-    } satisfies XHRInfo;
-    // eslint-disable-next-line prefer-rest-params
-    return savedOpen.apply(this, arguments as any);
+    if (patchedOpen !== aemeathXHROpen) return Reflect.apply(savedOpen, this, arguments);
+    const previous = opened.get(this);
+    try {
+      if (typeof method === 'string' && plainNetworkInput(url)) {
+        opened.set(this, {
+          method: method.toUpperCase(),
+          url: typeof url === 'string' ? url : url.href,
+        });
+      } else {
+        opened.delete(this);
+      }
+    } catch {
+      opened.delete(this);
+    }
+    try {
+      const result = Reflect.apply(savedOpen, this, arguments);
+      previous?.cleanup?.();
+      return result;
+    } catch (error) {
+      if (previous) opened.set(this, previous);
+      else opened.delete(this);
+      throw error;
+    }
   };
 
-  XMLHttpRequest.prototype.send = function aemeathXHRSend(
+  const nextSend: typeof proto.send = function aemeathXHRSend(
+    this: XMLHttpRequest,
     body?: Document | XMLHttpRequestBodyInit | null,
   ): void {
-    const info: XHRInfo | undefined = (this as any)[XHR_INFO_KEY];
-
-    if (!info || shouldIgnoreNetworkCapture() || !shouldAnyCaptureUrl(info.url)) {
-      return savedSend.call(this, body);
+    const forward = (): void => Reflect.apply(savedSend, this, arguments);
+    const request = opened.get(this);
+    if (
+      patchedSend !== aemeathXHRSend ||
+      !request ||
+      request.cleanup ||
+      shouldIgnoreNetworkCapture()
+    ) {
+      return forward();
     }
+    let targets = selectTargets(subscribers, request.url).filter((t) =>
+      subscribers.includes(t.sub),
+    );
+    if (!targets.length) return forward();
 
-    info.startTime = Date.now();
-
-    if (shouldAnyCaptureRequestBody() && body != null) {
-      info.requestBody = captureRequestBody(body);
-    }
-
+    let startTime: number;
+    try { startTime = Date.now(); } catch { return forward(); }
+    const info = {
+      method: request.method,
+      url: request.url,
+      startTime,
+      requestBody: targets.some((t) => t.request) ? captureRequestBody(body) : undefined,
+    };
+    const active = (sub: Subscriber) =>
+      opened.get(this) === request && subscribers.includes(sub);
     let isRecorded = false;
-
-    const cleanup = () => {
-      this.removeEventListener('readystatechange', handleReadyStateChange);
-      this.removeEventListener('loadend', handleLoadEnd);
-      this.removeEventListener('error', handleError);
-      this.removeEventListener('abort', handleAbort);
-      this.removeEventListener('timeout', handleTimeout);
+    let untrack: (() => void) | undefined;
+    const cleanup = (onlyInactive = false) => {
+      if (onlyInactive) {
+        targets = targets.filter(t => active(t.sub));
+        if (!targets.some(t => t.request)) info.requestBody = undefined;
+        if (targets.length) return;
+      }
+      untrack?.();
+      isRecorded = true;
+      if (request.cleanup === cleanup) delete request.cleanup;
+      for (const [type, listener] of listeners) {
+        try {
+          this.removeEventListener(type, listener);
+        } catch {
+          /* best effort */
+        }
+      }
     };
 
     const captureSuccess = () => {
-      let responseBody: unknown;
-      let responseCode: number | string | undefined;
-      let responseMessage: string | undefined;
-
-      if (shouldAnyCaptureResponseBody()) {
-        try {
-          if (this.responseType === '' || this.responseType === 'text') {
-            const maxSize = getMaxResponseBodySize();
-            let text = this.responseText;
-            if (text.length > maxSize) {
-              text = text.slice(0, maxSize);
+      deliver(
+        targets,
+        active,
+        {
+          type: 'xhr',
+          url: info.url,
+          method: info.method,
+          status: this.status,
+          statusText: this.statusText,
+          duration: Date.now() - info.startTime,
+          timestamp: info.startTime,
+          requestBody: info.requestBody,
+        },
+        (target) => {
+          try {
+            if (this.responseType !== '' && this.responseType !== 'text') {
+              return { responseBody: `[${this.responseType} response]` };
             }
-            responseBody = safeParseJSON(text);
+            const responseBody = safeParseJSON(
+              this.responseText.slice(0, responseLimit(target)),
+            );
             const biz = extractBusinessInfo(responseBody);
-            responseCode = biz.code;
-            responseMessage = biz.message;
-          } else {
-            responseBody = `[${this.responseType} response]`;
+            return { responseBody, responseCode: biz.code, responseMessage: biz.message };
+          } catch {
+            return { responseBody: '[Unable to read response body]' };
           }
-        } catch {
-          responseBody = '[Unable to read response body]';
-        }
-      }
-
-      notifyFiltered(info.url, {
-        type: 'xhr',
-        url: info.url,
-        method: info.method,
-        status: this.status,
-        statusText: this.statusText,
-        duration: Date.now() - info.startTime,
-        timestamp: info.startTime,
-        requestBody: info.requestBody,
-        responseBody,
-        responseCode,
-        responseMessage,
-      });
+        },
+      );
     };
 
     // Capture early on readyState=4 with a valid HTTP status.
@@ -174,26 +159,21 @@ function installPatch(): boolean {
     // after the response has already been delivered via onreadystatechange.
     const handleReadyStateChange = () => {
       if (this.readyState !== 4) return;
-      if (isRecorded) return;
       if (this.status === 0) return;
 
       isRecorded = true;
       captureSuccess();
-      cleanup();
     };
 
     const handleLoadEnd = () => {
-      if (isRecorded) { cleanup(); return; }
       isRecorded = true;
       captureSuccess();
-      cleanup();
     };
 
     // Per WHATWG XHR spec, error / abort / timeout / load events are mutually
     // exclusive. abort() fires the `abort` event, never `error` — so an
     // `error` event always indicates a genuine network failure.
     const handleError = () => {
-      if (isRecorded) return;
       isRecorded = true;
       const navigatorOnLine = typeof navigator !== 'undefined' ? navigator.onLine : true;
 
@@ -206,7 +186,8 @@ function installPatch(): boolean {
         // The XHR error event does not expose the underlying cause
         // (CORS / DNS / connection refused / SSL are indistinguishable).
         errorType = 'network.unknown';
-        errorMessage = 'Network Error: No response received (possible causes: CORS, DNS failure, connection refused, SSL error)';
+        errorMessage =
+          'Network Error: No response received (possible causes: CORS, DNS failure, connection refused, SSL error)';
       }
 
       const errorDetail: NetworkErrorDetail = {
@@ -215,7 +196,7 @@ function installPatch(): boolean {
         statusCode: this.status,
       };
 
-      notifyFiltered(info.url, {
+      deliver(targets, active, {
         type: 'xhr',
         url: info.url,
         method: info.method,
@@ -228,18 +209,16 @@ function installPatch(): boolean {
         errorType,
         errorDetail,
       });
-      cleanup();
     };
 
     // The `abort` event is fired only by an explicit xhr.abort() call
     // (spec-guaranteed, mutually exclusive with `error`), making this
     // classification 100% reliable.
     const handleAbort = () => {
-      if (isRecorded) return;
       isRecorded = true;
       const navigatorOnLine = typeof navigator !== 'undefined' ? navigator.onLine : true;
 
-      notifyFiltered(info.url, {
+      deliver(targets, active, {
         type: 'xhr',
         url: info.url,
         method: info.method,
@@ -256,16 +235,14 @@ function installPatch(): boolean {
           statusCode: 0,
         },
       });
-      cleanup();
     };
 
     const handleTimeout = () => {
-      if (isRecorded) return;
       isRecorded = true;
       const duration = Date.now() - info.startTime;
       const navigatorOnLine = typeof navigator !== 'undefined' ? navigator.onLine : true;
 
-      notifyFiltered(info.url, {
+      deliver(targets, active, {
         type: 'xhr',
         url: info.url,
         method: info.method,
@@ -282,33 +259,64 @@ function installPatch(): boolean {
           statusCode: 0,
         },
       });
-      cleanup();
     };
 
-    this.addEventListener('readystatechange', handleReadyStateChange);
-    this.addEventListener('loadend', handleLoadEnd);
-    this.addEventListener('error', handleError);
-    this.addEventListener('abort', handleAbort);
-    this.addEventListener('timeout', handleTimeout);
-
-    return savedSend.call(this, body);
+    // Only our own listeners are guarded. The native send and business
+    // listeners must keep their original return and exception semantics.
+    const guard = (observe: () => void) => () => {
+      if (isRecorded) return;
+      if (!targets.some(target => active(target.sub))) return cleanup();
+      try {
+        observe();
+      } catch {
+        // Host accessors may become unavailable after a request completes.
+        isRecorded = true;
+      } finally {
+        if (isRecorded) cleanup();
+      }
+    };
+    const listeners = [
+      ['readystatechange', guard(handleReadyStateChange)],
+      ['loadend', guard(handleLoadEnd)],
+      ['error', guard(handleError)],
+      ['abort', guard(handleAbort)],
+      ['timeout', guard(handleTimeout)],
+    ] as const;
+    request.cleanup = cleanup;
+    try {
+      for (const [type, listener] of listeners) this.addEventListener(type, listener);
+      if (!targets.some(t => active(t.sub))) cleanup();
+      else if (!isRecorded) untrack = pending.track(cleanup);
+    } catch {
+      cleanup();
+    }
+    try {
+      return forward();
+    } catch (error) {
+      cleanup();
+      throw error;
+    }
   };
 
-  patchedOpen = XMLHttpRequest.prototype.open;
-  patchedSend = XMLHttpRequest.prototype.send;
+  const restoreOpen = wrapMethod(proto, 'open', savedOpen, nextOpen);
+  if (!restoreOpen) return false;
+  const restoreSend = wrapMethod(proto, 'send', savedSend, nextSend);
+  if (!restoreSend) {
+    restoreOpen();
+    return false;
+  }
+  restoreXHR = () => {
+    restoreOpen();
+    restoreSend();
+  };
+  patchedOpen = nextOpen;
+  patchedSend = nextSend;
   return true;
 }
 
 function uninstallPatch(): void {
-  if (typeof window === 'undefined' || typeof XMLHttpRequest === 'undefined') return;
-  if (originalOpen != null && XMLHttpRequest.prototype.open === patchedOpen) {
-    XMLHttpRequest.prototype.open = originalOpen;
-  }
-  if (originalSend != null && XMLHttpRequest.prototype.send === patchedSend) {
-    XMLHttpRequest.prototype.send = originalSend;
-  }
-  originalOpen = null;
-  originalSend = null;
+  restoreXHR?.();
+  restoreXHR = undefined;
   patchedOpen = null;
   patchedSend = null;
 }
@@ -321,7 +329,10 @@ function uninstallPatch(): void {
  * Subscribe to XHR network events. The first subscriber triggers the
  * monkey-patch; unsubscribing the last one safely restores the originals.
  */
-export function instrumentXHR(handler: NetworkHandler, options: InstrumentOptions): Unsubscribe {
+export function instrumentXHR(
+  handler: NetworkHandler,
+  options: InstrumentOptions,
+): Unsubscribe {
   const sub: Subscriber = { handler, options };
   const needsPatch = subscribers.length === 0;
   subscribers.push(sub);
@@ -336,6 +347,7 @@ export function instrumentXHR(handler: NetworkHandler, options: InstrumentOption
     if (removed) return;
     removed = true;
     subscribers = subscribers.filter((s) => s !== sub);
+    pending.prune();
     if (subscribers.length === 0) {
       uninstallPatch();
     }
@@ -349,4 +361,5 @@ export function instrumentXHR(handler: NetworkHandler, options: InstrumentOption
 export function _resetXHRInstrumentation(): void {
   uninstallPatch();
   subscribers = [];
+  pending.prune();
 }

@@ -9,7 +9,9 @@
  * - Safe restoration: only restores if no third-party patch was applied after ours.
  */
 
-import type { NetworkEvent, NetworkHandler, InstrumentOptions, Unsubscribe, NetworkErrorType, NetworkErrorDetail } from './types';
+import { deliver, selectTargets, type Subscriber } from './subscribers';
+import type { NetworkEvent, NetworkHandler, InstrumentOptions, Unsubscribe } from './types';
+import { readMethod, wrapMethod } from '../utils/networkHooks';
 import { shouldIgnoreNetworkCapture } from '../utils/ignoreNetworkCapture';
 
 // ---------------------------------------------------------------------------
@@ -25,155 +27,158 @@ export interface MiniAppRequestAPI {
 // ---------------------------------------------------------------------------
 
 interface PatchState {
-  subscribers: Array<{ handler: NetworkHandler; options: InstrumentOptions }>;
+  subscribers: Subscriber[];
   originalRequest: (options: Record<string, unknown>) => unknown;
-  patchedRequest: (options: Record<string, unknown>) => unknown;
+  restore?: Unsubscribe;
 }
 
 const patchStates = new WeakMap<object, PatchState>();
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
-/**
- * Notify only subscribers whose `shouldCapture` matches the event URL.
- */
-function notifyFiltered(state: PatchState, url: string, event: NetworkEvent): void {
-  for (const sub of state.subscribers) {
-    try {
-      if (sub.options.shouldCapture(url)) {
-        sub.handler(event);
-      }
-    } catch {
-      // subscriber errors must not break request flow
+// The host may still be using these objects. Snapshot JSON data without
+// evaluating getters, toJSON, or other application conversion hooks.
+function snapshotData(value: unknown): unknown {
+  const seen = new WeakMap<object, object>();
+  const copy = (data: unknown): unknown => {
+    if (data == null || typeof data !== 'object') {
+      if (typeof data === 'function') throw new TypeError('Unsupported value');
+      return data;
     }
-  }
+    if (seen.has(data)) return seen.get(data);
+    const array = Array.isArray(data);
+    const proto = Object.getPrototypeOf(data);
+    if (!array && proto !== Object.prototype && proto !== null) throw new TypeError('Unsupported object');
+    const result = array ? new Array(data.length) : {};
+    seen.set(data, result);
+    for (const key of Object.keys(data)) {
+      const field = Object.getOwnPropertyDescriptor(data, key);
+      if (!field || !('value' in field)) throw new TypeError('Unsupported accessor');
+      Object.defineProperty(result, key, {
+        value: copy(field.value), enumerable: true, writable: true, configurable: true,
+      });
+    }
+    return result;
+  };
+  try { return copy(value); } catch { return undefined; }
 }
 
-function shouldAnyCaptureUrl(state: PatchState, url: string): boolean {
-  return state.subscribers.some((s) => s.options.shouldCapture(url));
-}
-
-function shouldAnyCaptureRequestBody(state: PatchState): boolean {
-  return state.subscribers.some((s) => s.options.captureRequestBody);
-}
-
-function shouldAnyCaptureResponseBody(state: PatchState): boolean {
-  return state.subscribers.some((s) => s.options.captureResponseBody);
-}
-
-// ---------------------------------------------------------------------------
-// Patch logic
-// ---------------------------------------------------------------------------
-
-function installPatch(api: MiniAppRequestAPI, state: PatchState): void {
+function installPatch(api: MiniAppRequestAPI, state: PatchState): boolean {
   const original = state.originalRequest;
+  const active = (sub: Subscriber) => state.subscribers.includes(sub);
 
-  const patched = (reqOptions: Record<string, unknown>): unknown => {
-    const url = String(reqOptions['url'] || '');
-    const method = String(reqOptions['method'] || 'GET').toUpperCase();
+  const patched = function (this: unknown, options: Record<string, unknown>): unknown {
+    const forward = () => Reflect.apply(original, this, arguments);
+    if (
+      !options ||
+      typeof options !== 'object' ||
+      !state.subscribers.length ||
+      shouldIgnoreNetworkCapture()
+    )
+      return forward();
 
-    if (shouldIgnoreNetworkCapture() || !shouldAnyCaptureUrl(state, url)) {
-      return original.call(api, reqOptions);
-    }
+    let wrapped: Record<string, unknown>;
+    try {
+      const descriptors = Object.getOwnPropertyDescriptors(options);
+      const canInspect = ['url', 'method', 'success', 'fail', 'complete'].every(
+        key => !(key in options) || (descriptors[key] && 'value' in descriptors[key]),
+      );
+      const url = descriptors.url?.value;
+      const methodValue = descriptors.method?.value ?? 'GET';
+      const targets = canInspect && typeof url === 'string' && typeof methodValue === 'string'
+        ? selectTargets(state.subscribers, url).filter(t => active(t.sub))
+        : [];
+      if (!targets.length) {
+        wrapped = options;
+      } else {
+        const method = (methodValue || 'GET').toUpperCase();
+        const timestamp = Date.now();
+        const requestBody = targets.some((t) => t.request)
+          ? snapshotData(descriptors.data?.value)
+          : undefined;
 
-    const startTime = Date.now();
-
-    let requestBody: unknown;
-    if (shouldAnyCaptureRequestBody(state) && reqOptions['data'] != null) {
-      requestBody = reqOptions['data'];
-    }
-
-    const wrappedOptions: Record<string, unknown> = {
-      ...reqOptions,
-      success: (res: Record<string, unknown>) => {
-        const duration = Date.now() - startTime;
-        let responseBody: unknown;
-        let responseCode: number | string | undefined;
-        let responseMessage: string | undefined;
-
-        if (shouldAnyCaptureResponseBody(state) && res['data'] != null) {
-          responseBody = res['data'];
-          if (typeof responseBody === 'object' && responseBody) {
-            const obj = responseBody as Record<string, unknown>;
-            responseCode = obj['code'] as number | string | undefined;
-            responseMessage = (obj['message'] || obj['msg']) as string | undefined;
+        const observe = (success: boolean, result: Record<string, unknown>) => {
+          if (!targets.some(target => active(target.sub))) return;
+          const field = (key: string) => Object.getOwnPropertyDescriptor(result, key)?.value;
+          const event: NetworkEvent = {
+            type: 'request',
+            url,
+            method,
+            timestamp,
+            duration: Date.now() - timestamp,
+            requestBody,
+          };
+          if (success) {
+            const status = field('statusCode') ?? field('status');
+            if (typeof status === 'number') event.status = status;
+            event.statusText = '';
+            deliver(targets, active, event, () => {
+              const data = snapshotData(field('data'));
+              if (data == null) return {};
+              const obj = data as Record<string, unknown>;
+              return {
+                responseBody: data,
+                responseCode: obj.code as number | string | undefined,
+                responseMessage: (obj.message || obj.msg) as string | undefined,
+              };
+            });
+          } else {
+            const message = field('errMsg') || field('errorMessage');
+            const raw = typeof message === 'string' ? message : 'Request failed';
+            deliver(targets, active, {
+              ...event,
+              status: 0,
+              statusText: 'Request Failed',
+              error: 'Network Error: ' + raw,
+              errorType: raw.includes('timeout')
+                ? 'network.timeout'
+                : raw.includes('abort')
+                  ? 'network.aborted'
+                  : 'network.unknown',
+              errorDetail: { statusCode: 0, raw },
+            });
           }
-        }
-
-        notifyFiltered(state, url, {
-          type: 'request',
-          url,
-          method,
-          status: (res['statusCode'] ?? res['status']) as number | undefined,
-          statusText: '',
-          duration,
-          timestamp: startTime,
-          requestBody,
-          responseBody,
-          responseCode,
-          responseMessage,
-        });
-
-        if (typeof reqOptions['success'] === 'function') {
-          (reqOptions['success'] as Function)(res);
-        }
-      },
-      fail: (err: Record<string, unknown>) => {
-        const duration = Date.now() - startTime;
-        const rawMessage = String(err['errMsg'] || err['errorMessage'] || 'Request failed');
-
-        let errorType: NetworkErrorType;
-        if (rawMessage.includes('timeout')) {
-          errorType = 'network.timeout';
-        } else if (rawMessage.includes('abort')) {
-          errorType = 'network.aborted';
-        } else {
-          errorType = 'network.unknown';
-        }
-
-        const errorDetail: NetworkErrorDetail = {
-          statusCode: 0,
-          raw: rawMessage,
         };
 
-        notifyFiltered(state, url, {
-          type: 'request',
-          url,
-          method,
-          status: 0,
-          statusText: 'Request Failed',
-          duration,
-          timestamp: startTime,
-          requestBody,
-          error: `Network Error: ${rawMessage}`,
-          errorType,
-          errorDetail,
-        });
-
-        if (typeof reqOptions['fail'] === 'function') {
-          (reqOptions['fail'] as Function)(err);
+        for (const key of ['success', 'fail', 'complete']) {
+          const descriptor = descriptors[key];
+          const callback = descriptor?.value;
+          if (callback != null && typeof callback !== 'function') continue;
+          if (key === 'complete' && !callback) continue;
+          descriptors[key] = {
+            enumerable: true,
+            writable: true,
+            configurable: true,
+            ...descriptor,
+            value: function (this: unknown, result: Record<string, unknown>) {
+              if (key !== 'complete') {
+                try {
+                  observe(key === 'success', result);
+                } catch {
+                  /* diagnostics only */
+                }
+              }
+              if (callback)
+                return Reflect.apply(callback, this === wrapped ? options : this, arguments);
+            },
+          };
         }
-      },
-      complete: (res: Record<string, unknown>) => {
-        if (typeof reqOptions['complete'] === 'function') {
-          (reqOptions['complete'] as Function)(res);
-        }
-      },
-    };
-
-    return original.call(api, wrappedOptions);
+        wrapped = Object.create(Object.getPrototypeOf(options), descriptors);
+      }
+    } catch {
+      return forward();
+    }
+    if (wrapped === options) return forward();
+    const args = Array.from(arguments);
+    args[0] = wrapped;
+    return Reflect.apply(original, this, args);
   };
 
-  api.request = patched;
-  state.patchedRequest = patched;
+  state.restore = wrapMethod(api, 'request', original, patched);
+  return !!state.restore;
 }
 
 function uninstallPatch(api: MiniAppRequestAPI, state: PatchState): void {
-  if (api.request === state.patchedRequest) {
-    api.request = state.originalRequest;
-  }
+  state.restore?.();
+  state.subscribers = [];
   patchStates.delete(api);
 }
 
@@ -195,7 +200,7 @@ export function instrumentMiniAppRequest(
   handler: NetworkHandler,
   options: InstrumentOptions,
 ): Unsubscribe {
-  if (!api || typeof api.request !== 'function') {
+  if (!api) {
     return () => {};
   }
 
@@ -203,13 +208,11 @@ export function instrumentMiniAppRequest(
 
   let state = patchStates.get(api);
   if (!state) {
-    state = {
-      subscribers: [sub],
-      originalRequest: api.request as (opts: Record<string, unknown>) => unknown,
-      patchedRequest: null as unknown as (opts: Record<string, unknown>) => unknown,
-    };
+    const originalRequest = readMethod(api, 'request');
+    if (!originalRequest) return () => {};
+    state = { subscribers: [sub], originalRequest };
+    if (!installPatch(api, state)) return () => {};
     patchStates.set(api, state);
-    installPatch(api, state);
   } else {
     state.subscribers.push(sub);
   }

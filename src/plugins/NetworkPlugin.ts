@@ -23,6 +23,7 @@ import type {
 import { instrumentFetch } from '../instrumentation/fetch';
 import { instrumentXHR } from '../instrumentation/xhr';
 import { instrumentMiniAppRequest } from '../instrumentation/miniapp-request';
+import { allowsCapture } from '../utils/networkHooks';
 import { RouteMatcher, type RouteMatchConfig } from '../utils/routeMatcher';
 
 export type { NetworkErrorType, NetworkErrorDetail } from '../instrumentation/types';
@@ -188,6 +189,8 @@ export class NetworkPlugin implements AemeathPlugin {
   }
 
   install(logger: AemeathInterface): void {
+    if (this.logger === logger) return;
+    if (this.logger) this.uninstall();
     this.logger = logger;
     this.platform = logger.platform;
 
@@ -307,9 +310,10 @@ export class NetworkPlugin implements AemeathPlugin {
 
     if (this.config.urlFilter) {
       try {
-        if (!this.config.urlFilter(url)) return false;
+        if (!allowsCapture(this.config.urlFilter(url))) return false;
       } catch {
-        // urlFilter error should not block network capture
+        // A broken policy cannot grant permission to inspect this request.
+        return false;
       }
     }
 

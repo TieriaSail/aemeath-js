@@ -32,9 +32,20 @@ export function captureRequestBody(body: unknown): unknown {
   try {
     if (typeof body === 'string') return safeParseJSON(body);
     if (typeof FormData !== 'undefined' && body instanceof FormData) return '[FormData]';
-    if (typeof Blob !== 'undefined' && body instanceof Blob) return `[Blob size=${body.size}]`;
-    if (typeof ArrayBuffer !== 'undefined' && body instanceof ArrayBuffer) return `[ArrayBuffer size=${body.byteLength}]`;
-    if (typeof URLSearchParams !== 'undefined' && body instanceof URLSearchParams) return body.toString();
+    if (typeof Blob !== 'undefined' && body instanceof Blob) {
+      const size = Object.getOwnPropertyDescriptor(Blob.prototype, 'size')?.get?.call(body);
+      return size === undefined ? '[Blob]' : `[Blob size=${size}]`;
+    }
+    if (typeof ArrayBuffer !== 'undefined' && body instanceof ArrayBuffer) {
+      const size = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength')?.get?.call(body);
+      return size === undefined ? '[ArrayBuffer]' : `[ArrayBuffer size=${size}]`;
+    }
+    if (typeof URLSearchParams !== 'undefined' && body instanceof URLSearchParams) {
+      // A subclass or instance converter can have side effects or redact data.
+      if (Object.getPrototypeOf(body) !== URLSearchParams.prototype ||
+          Object.prototype.hasOwnProperty.call(body, 'toString')) return '[URLSearchParams]';
+      return URLSearchParams.prototype.toString.call(body);
+    }
     if (typeof ReadableStream !== 'undefined' && body instanceof ReadableStream) return '[ReadableStream]';
     if (typeof Document !== 'undefined' && body instanceof Document) return '[Document]';
     return '[Non-string body]';

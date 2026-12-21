@@ -644,3 +644,347 @@ describe('NetworkPlugin', () => {
     });
   });
 });
+
+describe('network observation failure boundaries', () => {
+  it('does not send previous requests to a replacement logger on direct reinstall', async () => {
+    const saved = window.fetch;
+    let finish!: () => void;
+    const host = vi.fn(() => new Promise<Response>(ok => {
+      finish = () => ok(new Response('ok'));
+    }));
+    const first = new AemeathLogger({ enableConsole: false });
+    const next = new AemeathLogger({ enableConsole: false });
+    const observed = vi.spyOn(next, 'info');
+    const plugin = new NetworkPlugin({ interceptXHR: false, captureResponseBody: false });
+    window.fetch = host;
+    try {
+      plugin.install(first);
+      expect(window.fetch).not.toBe(host);
+      const pending = window.fetch('/old');
+      plugin.install(next);
+      plugin.install(next);
+      finish();
+      expect(await (await pending).text()).toBe('ok');
+      expect(observed).not.toHaveBeenCalled();
+      const current = window.fetch('/new');
+      finish();
+      await current;
+      expect(observed).toHaveBeenCalledOnce();
+      plugin.uninstall();
+      expect(window.fetch).toBe(host);
+    } finally {
+      plugin.uninstall();
+      first.destroy();
+      next.destroy();
+      window.fetch = saved;
+    }
+  });
+
+  it('skips monitoring when a URL policy fails, while forwarding the business request once', async () => {
+    const saved = window.fetch;
+    const host = vi.fn(async () => new Response('ok'));
+    const filter = vi.fn(() => { throw new Error('policy unavailable'); });
+    const logger = new AemeathLogger({ enableConsole: false });
+    const observed = vi.spyOn(logger, 'info');
+    const plugin = new NetworkPlugin({ interceptXHR: false, captureResponseBody: false, urlFilter: filter });
+    window.fetch = host;
+    try {
+      plugin.install(logger);
+      expect(window.fetch).not.toBe(host);
+      const response = await window.fetch('/filtered', { method: 'POST', body: 'sample' });
+      expect(await response.text()).toBe('ok');
+      expect(host).toHaveBeenCalledOnce();
+      expect(filter).toHaveBeenCalledOnce();
+      expect(observed).not.toHaveBeenCalled();
+    } finally {
+      plugin.uninstall();
+      logger.destroy();
+      window.fetch = saved;
+    }
+  });
+
+  it.each(['readystatechange', 'loadend', 'error', 'abort', 'timeout'])(
+    'isolates a failed diagnostic read during XHR %s and detaches all listeners',
+    type => {
+      const proto = XMLHttpRequest.prototype;
+      const saved = [proto.open, proto.send] as const;
+      const listeners = new Map<string, () => void>();
+      const add = vi.fn((name: string, fn: () => void) => listeners.set(name, fn));
+      const remove = vi.fn((name: string, fn: () => void) => {
+        if (listeners.get(name) === fn) listeners.delete(name);
+      });
+      const result = {};
+      const host = vi.fn(() => {
+        listeners.get(type)?.();
+        return result;
+      });
+      const logger = new AemeathLogger({ enableConsole: false });
+      const plugin = new NetworkPlugin({ interceptFetch: false });
+      proto.open = vi.fn();
+      proto.send = host;
+      const read = vi.fn(() => { throw new Error('unavailable status'); });
+      try {
+        plugin.install(logger);
+        expect(proto.send).not.toBe(host);
+        const xhr = Object.defineProperties(new XMLHttpRequest(), {
+          addEventListener: { value: add }, removeEventListener: { value: remove },
+          readyState: { get: read }, status: { get: read },
+        });
+        xhr.open('GET', '/xhr');
+        expect(xhr.send()).toBe(result);
+        expect(read).toHaveBeenCalledOnce();
+        expect(host).toHaveBeenCalledOnce();
+        expect(add).toHaveBeenCalledTimes(5);
+        expect(listeners.size).toBe(0);
+      } finally {
+        plugin.uninstall();
+        logger.destroy();
+        [proto.open, proto.send] = saved;
+      }
+    },
+  );
+});
+
+describe('network policy and request ownership', () => {
+  it.each(['url', 'response'])('does not interpret an asynchronous %s filter as permission', async kind => {
+    const saved = window.fetch;
+    const response = new Response('sample');
+    const clone = vi.spyOn(response, 'clone');
+    const host = vi.fn(async () => response);
+    const filter = vi.fn(() => Promise.resolve(false) as unknown as boolean);
+    const logger = new AemeathLogger({ enableConsole: false });
+    const observed = vi.spyOn(logger, 'info');
+    const plugin = new NetworkPlugin({
+      interceptXHR: false,
+      ...(kind === 'url' ? { urlFilter: filter } : { shouldCaptureResponseBody: filter }),
+    });
+    window.fetch = host;
+    try {
+      plugin.install(logger);
+      expect(window.fetch).not.toBe(host);
+      expect(await (await window.fetch('/sample')).text()).toBe('sample');
+      expect(host).toHaveBeenCalledOnce();
+      expect(filter).toHaveBeenCalledOnce();
+      expect(clone).not.toHaveBeenCalled();
+      expect(observed).toHaveBeenCalledTimes(kind === 'url' ? 0 : 1);
+    } finally {
+      plugin.uninstall();
+      logger.destroy();
+      window.fetch = saved;
+    }
+  });
+
+  it('leaves request conversion to the host and keeps its object out of logs', async () => {
+    const saved = window.fetch;
+    const body = new URLSearchParams({ a: 'first' });
+    const convert = vi.spyOn(body, 'toString');
+    const host = vi.fn(async (_input: unknown, init?: RequestInit) => new Response(String(init?.body)));
+    const logger = new AemeathLogger({ enableConsole: false });
+    const observed = vi.spyOn(logger, 'info');
+    const plugin = new NetworkPlugin({ interceptXHR: false, captureResponseBody: false });
+    window.fetch = host;
+    try {
+      const request = { method: 'POST', body };
+      const native = await (await window.fetch('/body', request)).text();
+      convert.mockClear();
+      plugin.install(logger);
+      expect(window.fetch).not.toBe(host);
+      expect(await (await window.fetch('/body', request)).text()).toBe(native);
+      expect(host).toHaveBeenCalledTimes(2);
+      expect(convert).toHaveBeenCalledOnce();
+      expect(observed).toHaveBeenCalledOnce();
+      const details = observed.mock.calls[0]![1] as { context: { requestData?: unknown } };
+      expect(details.context.requestData).not.toBe(body);
+    } finally {
+      plugin.uninstall();
+      logger.destroy();
+      window.fetch = saved;
+    }
+  });
+});
+
+it('does not call shadowed binary size getters during observation', async () => {
+  const saved = window.fetch;
+  const read = vi.fn(() => 123);
+  const logger = new AemeathLogger({ enableConsole: false });
+  const observed = vi.spyOn(logger, 'info');
+  const plugin = new NetworkPlugin({ interceptXHR: false, captureResponseBody: false });
+  const host = vi.fn(async () => new Response('ok'));
+  window.fetch = host;
+  try {
+    plugin.install(logger);
+    for (const [body, key] of [[new Blob(['a']), 'size'], [new ArrayBuffer(2), 'byteLength']] as const) {
+      Object.defineProperty(body, key, { get: read });
+      expect(await (await window.fetch('/data', { method: 'POST', body })).text()).toBe('ok');
+    }
+    expect(host).toHaveBeenCalledTimes(2);
+    expect(observed).toHaveBeenCalledTimes(2);
+    expect(read).not.toHaveBeenCalled();
+  } finally {
+    plugin.uninstall();
+    logger.destroy();
+    window.fetch = saved;
+  }
+});
+
+describe('pending XHR teardown', () => {
+  it.each(['available', 'missing'])('preserves business listeners on uninstall with WeakRef %s', mode => {
+    const proto = XMLHttpRequest.prototype;
+    const saved = [proto.open, proto.send] as const;
+    const logger = new AemeathLogger({ enableConsole: false });
+    const plugin = new NetworkPlugin({ interceptFetch: false });
+    const observed = vi.spyOn(logger, 'info');
+    const original = vi.fn();
+    proto.open = vi.fn();
+    proto.send = original;
+    try {
+      const xhr = new XMLHttpRequest();
+      const business = vi.fn();
+      xhr.addEventListener('loadend', business);
+      const add = vi.spyOn(xhr, 'addEventListener');
+      const remove = vi.spyOn(xhr, 'removeEventListener');
+      if (mode === 'missing') vi.stubGlobal('WeakRef', undefined);
+      plugin.install(logger);
+      expect(proto.send).not.toBe(original);
+      xhr.open('GET', '/slow');
+      xhr.send();
+      expect(original).toHaveBeenCalledOnce();
+      expect(add).toHaveBeenCalledTimes(5);
+      plugin.uninstall();
+      expect(proto.send).toBe(original);
+      if (mode === 'available') expect(remove).toHaveBeenCalledTimes(5);
+      xhr.dispatchEvent(new Event('loadend'));
+      expect(business).toHaveBeenCalledOnce();
+      expect(observed).not.toHaveBeenCalled();
+      expect(remove).toHaveBeenCalledTimes(5);
+      for (const [type, listener] of add.mock.calls) {
+        expect(remove).toHaveBeenCalledWith(type, listener);
+      }
+    } finally {
+      if (mode === 'missing') vi.unstubAllGlobals();
+      plugin.uninstall();
+      logger.destroy();
+      [proto.open, proto.send] = saved;
+    }
+  });
+});
+
+describe('URL conversion in network hooks', () => {
+  it.each(['toString', Symbol.toPrimitive])('leaves custom %s to the host and skips capture', async key => {
+    const proto = XMLHttpRequest.prototype;
+    const saved = [window.fetch, proto.open, proto.send] as const;
+    const converted = vi.fn(() => 'https://example.invalid/excluded');
+    const input = Object.defineProperty(new URL('https://example.invalid/public'), key, { value: converted });
+    const hostFetch = window.fetch = async value => new Response(String(value));
+    const hostOpen = proto.open = function (_method: string, url: string | URL) { void String(url); };
+    const hostSend = proto.send = vi.fn();
+    const filter = vi.fn((url: string) => !url.endsWith('/excluded'));
+    const logger = new AemeathLogger({ enableConsole: false });
+    const plugin = new NetworkPlugin({ urlFilter: filter, captureResponseBody: false });
+    try {
+      plugin.install(logger);
+      expect(window.fetch).not.toBe(hostFetch);
+      expect(proto.open).not.toBe(hostOpen);
+      expect(proto.send).not.toBe(hostSend);
+      expect(await (await window.fetch(input)).text()).toBe('https://example.invalid/excluded');
+      const xhr = new XMLHttpRequest();
+      xhr.open('GET', input);
+      xhr.send();
+      expect(hostSend).toHaveBeenCalledOnce();
+      expect(converted).toHaveBeenCalledTimes(2);
+      expect(filter).not.toHaveBeenCalled();
+      await window.fetch(new URL('https://example.invalid/control'));
+      expect(filter).toHaveBeenCalledWith('https://example.invalid/control');
+    } finally {
+      plugin.uninstall();
+      logger.destroy();
+      [window.fetch, proto.open, proto.send] = saved;
+    }
+  });
+});
+
+describe('stacked host operations', () => {
+  it.each(['cancel', 'symbol', 'accessor', 'custom', 'subclass'])('preserves the host fetch promise with %s', async kind => {
+    const saved = window.fetch;
+    const logger = new AemeathLogger({ enableConsole: false });
+    const info = vi.spyOn(logger, 'info');
+    const plugin = new NetworkPlugin({ interceptXHR: false, captureResponseBody: false });
+    const conversion = vi.fn(() => { throw new Error('the host did not call then'); });
+    const abort = vi.fn(function (this: unknown) { return this; });
+    class Task extends Promise<Response> {
+      cancel() { return this; }
+    }
+    const expected = new Response('ok');
+    const value = kind === 'subclass' ? Task.resolve(expected) : Promise.resolve(expected);
+    const cancel = Symbol('cancel');
+    if (kind === 'symbol') Object.defineProperty(value, cancel, { value: abort });
+    if (kind === 'cancel') Object.defineProperty(value, 'abort', { value: abort });
+    if (kind === 'accessor') Object.defineProperty(value, 'then', { get: conversion });
+    if (kind === 'custom') Object.defineProperty(value, 'then', { value: conversion });
+    // A mock that tracks promise settlement would itself consume then.
+    let calls = 0;
+    const host = (input: RequestInfo | URL) => {
+      calls++;
+      return input === '/control' ? Promise.resolve(new Response('control')) : value;
+    };
+    window.fetch = host;
+    try {
+      expect(await window.fetch('/task')).toBe(expected);
+      plugin.install(logger);
+      expect(window.fetch).not.toBe(host);
+      const result = window.fetch('/task');
+      expect(result).toBe(value);
+      if (kind === 'cancel') expect((result as typeof result & { abort(): unknown }).abort()).toBe(value);
+      if (kind === 'symbol') expect((result as typeof result & { [cancel](): unknown })[cancel]()).toBe(value);
+      if (kind === 'subclass') expect((result as Task).cancel()).toBe(value);
+      expect(await result).toBe(expected);
+      expect(conversion).not.toHaveBeenCalled();
+      expect(await (await window.fetch('/control')).text()).toBe('control');
+      expect(info).toHaveBeenCalledOnce();
+      expect(calls).toBe(3);
+    } finally {
+      plugin.uninstall();
+      logger.destroy();
+      window.fetch = saved;
+    }
+  });
+
+  it.each([true, false])('forwards XHR once if the diagnostic clock throws, success = %s', success => {
+    const proto = XMLHttpRequest.prototype;
+    const saved = [proto.open, proto.send] as const;
+    const logger = new AemeathLogger({ enableConsole: false });
+    const plugin = new NetworkPlugin({ interceptFetch: false });
+    const sentinel = {};
+    const failure = new Error('host send');
+    const host = vi.fn(() => {
+      if (!success) throw failure;
+      return sentinel;
+    });
+    proto.open = vi.fn();
+    proto.send = host;
+    try {
+      plugin.install(logger);
+      expect(proto.send).not.toBe(host);
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', '/test');
+      const clock = Date.now;
+      let actual: unknown;
+      try {
+        Date.now = () => { throw new Error('clock unavailable'); };
+        actual = xhr.send('body');
+      } catch (error) {
+        actual = error;
+      } finally {
+        Date.now = clock;
+      }
+      expect(actual).toBe(success ? sentinel : failure);
+      expect(host).toHaveBeenCalledOnce();
+      expect(host).toHaveBeenCalledWith('body');
+      expect(host.mock.contexts[0]).toBe(xhr);
+    } finally {
+      plugin.uninstall();
+      logger.destroy();
+      [proto.open, proto.send] = saved;
+    }
+  });
+});

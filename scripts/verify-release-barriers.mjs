@@ -3,6 +3,7 @@ import { browserContracts } from './browser-contracts.mjs';
 // evidence. Mutate private copies only, never the candidate that will be tested.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { appendFileSync, cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -11,11 +12,19 @@ import { verifyBrowserResults } from './verify-browser-results.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const candidate = join(root, '.release-candidate');
-for (const fault of ['archive', 'commit', 'version', 'lockfile', 'dirty-worktree', 'missing-manifest', 'missing-package']) {
+for (const fault of ['control', 'replaced-pair', 'empty-workflow-hash', 'archive', 'commit', 'version', 'lockfile', 'dirty-worktree', 'missing-manifest', 'missing-package']) {
   const scratch = mkdtempSync(join(tmpdir(), 'aemeath-barrier-'));
   try {
     cpSync(join(candidate, 'package.tgz'), join(scratch, 'package.tgz'));
     const manifest = JSON.parse(readFileSync(join(candidate, 'manifest.json'), 'utf8'));
+    const workflowHash = manifest.archiveHash;
+    if (fault === 'replaced-pair') {
+      // Change gzip mtime without changing the extracted package, then update its sidecar.
+      const archive = readFileSync(join(scratch, 'package.tgz'));
+      archive[4] ^= 1;
+      writeFileSync(join(scratch, 'package.tgz'), archive);
+      manifest.archiveHash = createHash('sha256').update(archive).digest('hex');
+    }
     if (fault === 'archive') appendFileSync(join(scratch, 'package.tgz'), 'corruption');
     if (fault === 'commit') manifest.commit = '0'.repeat(40);
     if (fault === 'version') manifest.version = '0.0.0';
@@ -27,10 +36,18 @@ for (const fault of ['archive', 'commit', 'version', 'lockfile', 'dirty-worktree
     if (fault === 'dirty-worktree') args.push('--require-clean');
     const result = spawnSync(process.execPath, args, {
       cwd: root, encoding: 'utf8', timeout: 10_000,
+      env: { ...process.env, CANDIDATE_SHA256: fault === 'empty-workflow-hash' ? '' : workflowHash },
     });
     assert.equal(result.error, undefined, `${fault}: test runner failed`);
+    if (fault === 'control') {
+      assert.equal(result.status, 0, result.stderr);
+      console.log('Release barrier accepted the original candidate');
+      continue;
+    }
     assert.notEqual(result.status, 0, `${fault}: release barrier incorrectly accepted bad candidate`);
     const expected = {
+      'replaced-pair': /Candidate workflow checksum mismatch/,
+      'empty-workflow-hash': /Candidate workflow checksum mismatch/,
       archive: /Candidate checksum mismatch/, commit: /Candidate commit mismatch/,
       version: /Candidate version mismatch/, lockfile: /Candidate lockfile mismatch/,
       'dirty-worktree': /Candidate contains uncommitted work/,

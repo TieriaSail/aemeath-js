@@ -22,16 +22,12 @@ import type {
   NetworkErrorDetail,
 } from './types';
 import { safeParseJSON, extractBusinessInfo, captureRequestBody } from './helpers';
+import { allowsCapture, observeFetchResult, readMethod, wrapMethod, plainNetworkInput } from '../utils/networkHooks';
 import { shouldIgnoreNetworkCapture } from '../utils/ignoreNetworkCapture';
 
-// ---------------------------------------------------------------------------
-// Singleton state
-// ---------------------------------------------------------------------------
-
-interface Subscriber {
-  handler: NetworkHandler;
-  options: InstrumentOptions;
-}
+import {
+  deliver, responseLimit, selectTargets, wantsResponse, type Subscriber, type Target,
+} from './subscribers';
 
 interface ResponseBodyReadResult {
   bytes: Uint8Array;
@@ -44,7 +40,7 @@ interface ResponseBodyReadTask {
 }
 
 interface ActiveCapture {
-  targets: Set<Subscriber>;
+  targets: Set<Target>;
   task: ResponseBodyReadTask;
 }
 
@@ -52,37 +48,27 @@ const DEFAULT_MAX_RESPONSE_BODY_SIZE = 10240;
 const DEFAULT_RESPONSE_BODY_CAPTURE_TIMEOUT = 2000;
 
 let subscribers: Subscriber[] = [];
-let originalFetch: typeof fetch | null = null;
+let restoreFetch: Unsubscribe | undefined;
 let patchedFetch: typeof fetch | null = null;
 const activeCaptures = new Set<ActiveCapture>();
 
-/**
- * Notify only subscribers whose `shouldCapture` matches the event URL.
- * This ensures each subscriber only receives events it opted in to.
- */
-function getMatchingSubscribers(url: string): Subscriber[] {
-  const matching: Subscriber[] = [];
-  for (const sub of subscribers) {
-    try {
-      if (sub.options.shouldCapture(url)) {
-        matching.push(sub);
-      }
-    } catch {
-      // filter errors must not break fetch flow
-    }
-  }
-  return matching;
+function notifySubscribers(targets: Target[], event: NetworkEvent): void {
+  deliver(targets, sub => subscribers.includes(sub), event);
 }
 
-function notifySubscribers(targets: Subscriber[], event: NetworkEvent): void {
-  for (const sub of targets) {
-    if (!subscribers.includes(sub)) continue;
-    try {
-      sub.handler(event);
-    } catch {
-      // subscriber errors must not break fetch flow
-    }
+// RequestInit is a Web IDL dictionary. Leave conversion and accessors to
+// the host, including getters inherited from an options prototype.
+function inspectFetchOptions(init?: RequestInit): RequestInit | null {
+  if (init == null) return {};
+  const result: RequestInit = {};
+  for (const key of ['method', 'body'] as const) {
+    const property = Object.getOwnPropertyDescriptor(init, key);
+    if (!property && !(key in init)) continue;
+    if (!property || !('value' in property)) return null;
+    if (key === 'method') result.method = property.value;
+    else result.body = property.value;
   }
+  return result;
 }
 
 function defaultShouldCaptureResponseBody(context: ResponseBodyCaptureContext): boolean {
@@ -117,36 +103,29 @@ function defaultShouldCaptureResponseBody(context: ResponseBodyCaptureContext): 
   );
 }
 
-function shouldCaptureResponseBody(
-  sub: Subscriber,
+function evaluateFilter(
+  filter: NonNullable<Target['filter']>,
   context: ResponseBodyCaptureContext,
 ): boolean {
-  if (!sub.options.captureResponseBody) return false;
-  const filter = sub.options.shouldCaptureResponseBody ?? defaultShouldCaptureResponseBody;
+  if (filter === defaultShouldCaptureResponseBody) return filter(context);
+  return allowsCapture(filter({ ...context, headers: new Headers(context.headers) }));
+}
+
+function shouldCaptureResponseBody(
+  target: Target,
+  context: ResponseBodyCaptureContext,
+  approved: Map<Target, NonNullable<Target['filter']>>,
+): boolean {
+  if (!wantsResponse(target)) return false;
   try {
-    return filter(context);
+    const initial = target.filter ?? defaultShouldCaptureResponseBody;
+    const current = target.sub.options.shouldCaptureResponseBody ?? defaultShouldCaptureResponseBody;
+    if (!evaluateFilter(initial, context) || (initial !== current && !evaluateFilter(current, context))) return false;
+    approved.set(target, current);
+    return true;
   } catch {
     return false;
   }
-}
-
-function getMaxResponseBodySize(targets: Subscriber[]): number {
-  let max = 0;
-  for (const sub of targets) {
-    max = Math.max(max, normalizeByteLimit(sub.options.maxResponseBodySize));
-  }
-  return max;
-}
-
-function getResponseBodyCaptureTimeout(targets: Subscriber[]): number {
-  let timeout = Number.POSITIVE_INFINITY;
-  for (const sub of targets) {
-    timeout = Math.min(
-      timeout,
-      normalizeCaptureTimeout(sub.options.responseBodyCaptureTimeout),
-    );
-  }
-  return Number.isFinite(timeout) ? timeout : DEFAULT_RESPONSE_BODY_CAPTURE_TIMEOUT;
 }
 
 function normalizeByteLimit(value: number): number {
@@ -283,7 +262,9 @@ function readResponseBodyAtMost(
 
 function cancelCapturesForSubscriber(subscriber: Subscriber): void {
   for (const capture of activeCaptures) {
-    capture.targets.delete(subscriber);
+    for (const target of capture.targets) {
+      if (target.sub === subscriber) capture.targets.delete(target);
+    }
     if (capture.targets.size === 0) capture.task.cancel();
   }
 }
@@ -298,46 +279,50 @@ function cancelAllActiveCaptures(): void {
 // ---------------------------------------------------------------------------
 
 function installPatch(): boolean {
-  if (typeof window === 'undefined' || !window.fetch) return false;
-  if (originalFetch != null) return true;
+  if (typeof window === 'undefined') return false;
+  if (restoreFetch) return true;
+  const saved = readMethod(window, 'fetch');
+  if (!saved) return false;
 
-  originalFetch = window.fetch;
-  const saved = originalFetch;
-
-  const replacement: typeof fetch = async function aemeathFetchPatch(
+  const replacement: typeof fetch = function aemeathFetchPatch(
+    this: unknown,
     input: RequestInfo | URL,
     init?: RequestInit,
   ): Promise<Response> {
-    // 上报回调窗口内发起的请求：原样放行，绝不记入 NetworkPlugin。
-    // 必须在「发起时」判断——若等响应回来再跳过，窗口可能已关上，而且
-    // 中间态仍会占用 activeCaptures。
-    if (shouldIgnoreNetworkCapture()) {
-      return saved.call(window, input, init);
-    }
+    const forward = (): Promise<Response> => Reflect.apply(saved, this, arguments);
+    if (patchedFetch !== replacement || shouldIgnoreNetworkCapture()) return forward();
 
-    const startTime = Date.now();
-    const url =
-      typeof input === 'string'
-        ? input
-        : input instanceof URL
-          ? input.href
-          : input.url;
-    const isRequest = typeof Request !== 'undefined' && input instanceof Request;
-    const method = (init?.method ?? (isRequest ? input.method : 'GET')).toUpperCase();
-
-    const initialSubscribers = getMatchingSubscribers(url);
-    if (initialSubscribers.length === 0) {
-      return saved.call(window, input, init);
-    }
-
-    let requestBody: unknown;
-    const body = init?.body ?? (isRequest ? input.body : null);
-    if (initialSubscribers.some((sub) => sub.options.captureRequestBody) && body) {
-      requestBody = captureRequestBody(body);
-    }
-
+    let options: RequestInit | null;
     try {
-      const response = await saved.call(window, input, init);
+      options = plainNetworkInput(input) ? inspectFetchOptions(init) : null;
+      if (options?.method != null && typeof options.method !== 'string') options = null;
+    } catch {
+      return forward();
+    }
+    if (!options) return forward();
+
+    let url: string;
+    let method: string;
+    let initialSubscribers: Target[];
+    let requestBody: unknown;
+    let startTime: number;
+    try {
+      startTime = Date.now();
+      url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      const isRequest = typeof Request !== 'undefined' && input instanceof Request;
+      method = (options.method ?? (isRequest ? input.method : 'GET')).toUpperCase();
+      initialSubscribers = selectTargets(subscribers, url).filter(t => subscribers.includes(t.sub));
+      if (initialSubscribers.some(t => t.request)) {
+        const body = options.body ?? (isRequest ? input.body : null);
+        if (body != null) requestBody = captureRequestBody(body);
+      }
+    } catch {
+      return forward();
+    }
+    const pending = forward();
+    if (!initialSubscribers.length) return pending;
+
+    function onResponse(response: Response): void {
       const duration = Date.now() - startTime;
       const event: NetworkEvent = {
         type: 'fetch',
@@ -352,8 +337,8 @@ function installPatch(): boolean {
 
       // A request belongs to the subscribers that matched when it started.
       // This prevents late subscribers and route changes from reclassifying it.
-      const matchingSubscribers = initialSubscribers.filter((sub) =>
-        subscribers.includes(sub),
+      const matchingSubscribers = initialSubscribers.filter((target) =>
+        subscribers.includes(target.sub),
       );
       const captureContext: ResponseBodyCaptureContext = {
         url,
@@ -361,9 +346,23 @@ function installPatch(): boolean {
         status: response.status,
         headers: response.headers,
       };
+      const approved = new Map<Target, NonNullable<Target['filter']>>();
       const bodySubscribers = matchingSubscribers.filter((sub) =>
-        shouldCaptureResponseBody(sub, captureContext),
+        shouldCaptureResponseBody(sub, captureContext, approved),
       );
+      const canDeliverBody = (target: Target) => {
+        if (!wantsResponse(target)) return false;
+        try {
+          // Reading the stream is asynchronous. Only evaluate a replacement policy.
+          const current = target.sub.options.shouldCaptureResponseBody ?? defaultShouldCaptureResponseBody;
+          if (current === approved.get(target)) return true;
+          if (!evaluateFilter(current, captureContext)) return false;
+          approved.set(target, current);
+          return true;
+        } catch {
+          return false;
+        }
+      };
       const metadataSubscribers = matchingSubscribers.filter(
         (sub) => !bodySubscribers.includes(sub),
       );
@@ -371,14 +370,16 @@ function installPatch(): boolean {
       // Subscribers that do not want this body receive metadata immediately.
       notifySubscribers(metadataSubscribers, event);
 
-      if (bodySubscribers.length > 0) {
-        const maxSize = getMaxResponseBodySize(bodySubscribers);
-        const timeout = getResponseBodyCaptureTimeout(bodySubscribers);
+      const remaining = bodySubscribers.filter(t => subscribers.includes(t.sub) && canDeliverBody(t));
+      notifySubscribers(bodySubscribers.filter(t => !remaining.includes(t)), event);
+      if (remaining.length > 0) {
+        const maxSize = Math.max(...remaining.map(responseLimit));
+        const timeout = Math.min(...remaining.map(t => normalizeCaptureTimeout(t.timeout)));
         try {
           const cloned = response.clone();
           const task = readResponseBodyAtMost(cloned, maxSize, timeout);
           const capture: ActiveCapture = {
-            targets: new Set(bodySubscribers),
+            targets: new Set(remaining),
             task,
           };
           activeCaptures.add(capture);
@@ -386,9 +387,11 @@ function installPatch(): boolean {
           void task.promise
             .then((result) => {
               for (const sub of Array.from(capture.targets)) {
-                const subscriberLimit = normalizeByteLimit(
-                  sub.options.maxResponseBodySize,
-                );
+                if (!canDeliverBody(sub)) {
+                  notifySubscribers([sub], event);
+                  continue;
+                }
+                const subscriberLimit = responseLimit(sub);
                 const bytes = result.bytes.subarray(0, subscriberLimit);
                 const responseBody = safeParseJSON(new TextDecoder().decode(bytes));
                 const biz = extractBusinessInfo(responseBody);
@@ -405,26 +408,26 @@ function installPatch(): boolean {
               }
             })
             .catch(() => {
-              notifySubscribers(Array.from(capture.targets), {
-                ...event,
-                responseBody: '[Unable to read response body]',
-              });
+              for (const target of capture.targets) {
+                notifySubscribers([target], canDeliverBody(target)
+                  ? { ...event, responseBody: '[Unable to read response body]' }
+                  : event);
+              }
             })
             .finally(() => {
               activeCaptures.delete(capture);
             });
         } catch {
-          notifySubscribers(bodySubscribers, {
-            ...event,
-            responseBody: '[Unable to read response body]',
-          });
+          for (const target of remaining) {
+            notifySubscribers([target], canDeliverBody(target)
+              ? { ...event, responseBody: '[Unable to read response body]' }
+              : event);
+          }
         }
       }
+    }
 
-      // Body capture continues independently; business code receives the
-      // original Response as soon as the response headers are available.
-      return response;
-    } catch (error) {
+    function onFailure(error: unknown): void {
       const navigatorOnLine = typeof navigator !== 'undefined' ? navigator.onLine : true;
       // Read `name` / `message` as plain properties instead of relying on
       // `instanceof Error`: cross-realm errors (iframe / worker / jsdom)
@@ -476,22 +479,21 @@ function installPatch(): boolean {
       };
 
       notifySubscribers(initialSubscribers, event);
-      throw error;
     }
+
+    return observeFetchResult(pending, onResponse, onFailure);
   };
 
-  window.fetch = replacement;
+  restoreFetch = wrapMethod(window, 'fetch', saved, replacement);
+  if (!restoreFetch) return false;
   patchedFetch = replacement;
   return true;
 }
 
 function uninstallPatch(): void {
   cancelAllActiveCaptures();
-  if (originalFetch == null) return;
-  if (typeof window !== 'undefined' && window.fetch === patchedFetch) {
-    window.fetch = originalFetch;
-  }
-  originalFetch = null;
+  restoreFetch?.();
+  restoreFetch = undefined;
   patchedFetch = null;
 }
 

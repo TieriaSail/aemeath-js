@@ -63,6 +63,8 @@ jobs:
           path: .release-candidate
 
       - name: Verify candidate bytes, version, lockfile and tag commit
+        env:
+          CANDIDATE_SHA256: ${{ needs.validation.outputs.sha256 }}
         run: node scripts/release-candidate.mjs verify
 
       - name: Publish to npm

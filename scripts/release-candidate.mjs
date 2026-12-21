@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, resolve, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -12,12 +12,20 @@ const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
 const commit = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim();
 const workspaceClean = execFileSync('git', ['status', '--porcelain'], { cwd: root, encoding: 'utf8' }).trim() === '';
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
-const lockHash = digest(readFileSync(join(root, 'package-lock.json')));
+const lockBytes = readFileSync(join(root, 'package-lock.json'));
+const lockHash = digest(lockBytes);
+const lock = JSON.parse(lockBytes.toString('utf8'));
+for (const metadata of [lock, lock.packages?.['']]) {
+  assert.equal(metadata?.name, pkg.name, 'Lockfile package name mismatch');
+  assert.equal(metadata?.version, pkg.version, 'Lockfile package version mismatch');
+}
+const inActions = process.env.GITHUB_ACTIONS === 'true';
+if (inActions) assert.equal(commit, process.env.GITHUB_SHA, 'Workflow commit mismatch');
 const archivePath = join(directory, 'package.tgz');
 const manifestPath = join(directory, 'manifest.json');
 
 if (process.argv[2] === 'create') {
-  if (process.env.GITHUB_ACTIONS === 'true') assert.ok(workspaceClean, 'CI candidate must come from a clean checkout');
+  if (inActions) assert.ok(workspaceClean, 'CI candidate must come from a clean checkout');
   assert.ok(existsSync(join(root, 'dist/plugins/BrowserApiErrorsPlugin.js')), 'Build must complete before packaging');
   mkdirSync(directory, { recursive: true });
   const scratch = mkdtempSync(join(tmpdir(), 'aemeath-pack-'));
@@ -45,8 +53,13 @@ assert.equal(manifest.version, pkg.version, 'Candidate version mismatch');
 assert.equal(manifest.commit, commit, 'Candidate commit mismatch');
 assert.equal(manifest.lockHash, lockHash, 'Candidate lockfile mismatch');
 assert.equal(digest(readFileSync(archivePath)), manifest.archiveHash, 'Candidate checksum mismatch');
-if (process.env.GITHUB_ACTIONS === 'true' || process.argv.includes('--require-clean')) {
+if (inActions || process.argv.includes('--require-clean')) {
   assert.equal(manifest.workspaceClean, true, 'Candidate contains uncommitted work');
+}
+// The producing job sends this independently of the downloadable archive and manifest.
+const workflowHash = process.env.CANDIDATE_SHA256;
+if (process.argv[2] === 'verify' && (inActions || workflowHash !== undefined)) {
+  assert.equal(manifest.archiveHash, workflowHash, 'Candidate workflow checksum mismatch');
 }
 // Extract only after identity and byte checks. Artifact comes from this exact
 // workflow run; test processes and publishing consume this same archive.
@@ -55,4 +68,7 @@ execFileSync('tar', ['-xzf', archivePath, '-C', directory]);
 const packed = JSON.parse(readFileSync(join(directory, 'package/package.json'), 'utf8'));
 assert.equal(packed.name, pkg.name, 'Packed name mismatch');
 assert.equal(packed.version, pkg.version, 'Packed version mismatch');
+if (inActions && process.argv[2] === 'create') {
+  appendFileSync(process.env.GITHUB_OUTPUT, `sha256=${manifest.archiveHash}\n`);
+}
 console.log(`Verified candidate: ${pkg.name}@${pkg.version}, commit ${commit}, sha256 ${manifest.archiveHash}`);
