@@ -1,3 +1,8 @@
+import {
+  QUEUE_PERSISTENCE, CLEARED_LOGS, PENDING_LOGS, REFRESH_CACHE, RESTORE_SPLIT, SPLIT_PROGRESS,
+  usesBeforeSend, validateSplitProgress,
+  type QueuePersistence, type ConfirmedPart, type QueueSnapshot,
+} from './offline/QueuePersistence';
 import { PERSISTED } from './submission/registry';
 import { RECEIPTS } from './deduplication/receipts';
 /**
@@ -9,7 +14,7 @@ import { RECEIPTS } from './deduplication/receipts';
  * 把这些塞进主上传通道只会让核心链路更容易出 bug。
  * 标准入口配置 upload 时会默认安装本插件，也可用 `offlinePersistence: false` 关闭。
  *
- * 工作方式（全部基于事件，不侵入 UploadPlugin 内部）：
+ * 默认 before-send，在网络发送前等待写入。on-failure 沿用暂停、重试等事件触发的持久化。
  *
  * ```
  * upload:paused  → 之后 upload:enqueued 的日志镜像落盘
@@ -63,7 +68,10 @@ import {
 } from './offline/CrossTabCapability';
 
 type RuntimeOfflineRecordMeta = OfflineRecordMeta &
-  Partial<CoordinatedOfflineRecordMeta>;
+  Partial<CoordinatedOfflineRecordMeta> & {
+    /** Validated group progress, shared in memory only. */
+    cachedProgress?: readonly ConfirmedPart[];
+  };
 
 /** 补传时打在日志上的来源标记，用于防止"补传失败 → 再次落盘"的死循环 */
 export const OFFLINE_REPLAY_SOURCE = 'offline-replay';
@@ -174,6 +182,11 @@ function pendingResourcePurges(resources: readonly string[]): Promise<void>[] {
  */
 const PENDING_RECORD_DELETES = new Map<string, Set<string>>();
 
+// A soft remount can replace the plugin before a failed confirmation is
+// committed. Keep identity only, scoped to the backend that actually held it.
+type InterruptedConfirmation = Pick<OfflineRecordMeta, 'logId' | 'capturedAt' | 'storedAt' | 'splitId'>;
+const INTERRUPTED_CONFIRMATIONS = new Map<string, InterruptedConfirmation[]>();
+
 function notePendingRecordDelete(
   resources: readonly string[],
   logId: string,
@@ -216,7 +229,10 @@ function hasPendingRecordDeletes(resources: readonly string[]): boolean {
 }
 
 function clearPendingDeletesForResources(resources: readonly string[]): void {
-  for (const resource of resources) PENDING_RECORD_DELETES.delete(resource);
+  for (const resource of resources) {
+    PENDING_RECORD_DELETES.delete(resource);
+    INTERRUPTED_CONFIRMATIONS.delete(resource);
+  }
 }
 
 const KV_DEFAULT_MAX_ENTRIES = 100;
@@ -328,6 +344,8 @@ function isCompleteSplitGroup(
 }
 
 export interface OfflinePersistencePluginOptions {
+  /** Persist before transport by default. Use on-failure for the previous pause/retry policy. @default 'before-send' */
+  strategy?: 'on-failure' | 'before-send';
   /**
    * 存储后端（默认 `'auto'`：IndexedDB → localStorage → noop）
    *
@@ -463,8 +481,6 @@ async function runOfflinePersistencePurge(
         } catch {
           continue;
         }
-      } else if (platform.type === 'unknown') {
-        continue;
       }
       const targetResource =
         preference === 'indexeddb' ? `idb:${dbName}` : `kv:${key}`;
@@ -477,6 +493,7 @@ async function runOfflinePersistencePurge(
           dbName,
           keyPrefix: key,
           allowFallback: false,
+          forPurge: true,
         });
         const actualResources = backendResourceKeys(
           { dbName, key },
@@ -588,6 +605,8 @@ export class OfflinePersistencePlugin implements AemeathPlugin {
   private crossTabStoreCleared: (() => void) | null = null;
   private crossTabStop: (() => Promise<void>) | null = null;
   private ready: Promise<void> | null = null;
+  private pendingClears = 0;
+  private clearGeneration = 0;
   private destroyed = false;
 
   /** 实际认领的 IDB/KV 资源；两种后端的命名空间并不相同 */
@@ -614,6 +633,8 @@ export class OfflinePersistencePlugin implements AemeathPlugin {
   private readonly deliveredTombstones = new Set<string>();
   /** 非 claim 的内存副本成功后，等待 split-progress 原子删除提交的 logId。 */
   private readonly pendingCoordinatedSuccesses = new Set<string>();
+  /** Network success is final even if writing the coordinate fails. */
+  private readonly pendingPartConfirmations = new Set<string>();
   /**
    * store 尚未打开时收到的落盘请求
    *
@@ -682,6 +703,7 @@ export class OfflinePersistencePlugin implements AemeathPlugin {
     const key = options.key ?? '__aemeath_offline__';
     this.defaultNamespace = `${dbName}:${key}`;
     this.options = {
+      strategy: usesBeforeSend(options) ? 'before-send' : 'on-failure',
       storage: options.storage ?? 'auto',
       ttl: positive(options.ttl, 7 * 24 * 60 * 60 * 1000, 0),
       replayBatchSize: positiveInteger(options.replayBatchSize, 10),
@@ -702,10 +724,119 @@ export class OfflinePersistencePlugin implements AemeathPlugin {
     };
   }
 
+  // One shared wait per owner, including when the network slots are busy.
+  private readonly preparations = new Map<RecoveryCacheItem, Promise<void>>();
+
+  private persistence?: QueuePersistence;
+
+  /** @internal Each installation gets a new identity to fence stale async work. */
+  get [QUEUE_PERSISTENCE](): QueuePersistence | undefined {
+    return this.destroyed ? undefined : this.persistence;
+  }
+
+  private prepareOnce(items: readonly QueueSnapshot[]): Promise<void> {
+    const first = items[0];
+    if (!first) return Promise.resolve();
+    const pending = this.preparations.get(first);
+    if (pending) return pending;
+    const task = this.prepareBeforeSend(items).finally(() => {
+      for (const item of items) {
+        if (this.preparations.get(item) === task) this.preparations.delete(item);
+      }
+    });
+    for (const item of items) this.preparations.set(item, task);
+    return task;
+  }
+
+  private ownsSnapshot(item: QueueSnapshot): boolean {
+    if (!this.storageOperational || this.destroyed) return false;
+    const meta = this.index.get(item.log.logId);
+    if (item.confirmedParts?.some(part => {
+      if (meta?.cachedProgress?.some(saved => saved.logId === part.logId &&
+          saved.capturedAt === part.capturedAt && saved.splitIndex === part.splitIndex &&
+          saved.splitTotal === part.splitTotal && saved.splitId === part.splitId)) return false;
+      const proof = this.index.get(part.logId);
+      return !proof?.partDelivered || this.pendingPartConfirmations.has(part.logId) ||
+        proof.splitId !== part.splitId || proof.capturedAt !== part.capturedAt;
+    })) return false;
+    return !!meta && meta.capturedAt === item.log.timestamp &&
+      !this.hasTerminalIntent(meta.logId) &&
+      (meta.notBefore ?? 0) >= Math.max(item.parkedUntil ?? 0, item.nextAttemptAt ?? 0) &&
+      (meta.serverNotBefore ?? 0) >= (item.serverNotBefore ?? 0);
+  }
+
+  private async prepareBeforeSend(items: readonly QueueSnapshot[]): Promise<void> {
+    const epoch = this.epoch;
+    const upload = this.getUploadPlugin();
+    if (!upload) return;
+    const cleared = () => items.some(item => upload[CLEARED_LOGS]?.has(item.log));
+    if (cleared()) return;
+    const current = () => this.isEpoch(epoch) && this.getUploadPlugin() === upload;
+    let expired = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const commit = async () => {
+      await this.ready;
+      if (!current() || !this.storageOperational || expired) return;
+      await this.enqueueOp(async () => {
+        if (!current() || cleared() || expired || !this.storageOperational) return;
+        const progress = items[0]?.confirmedParts;
+        if (progress?.length && !this.crossTabStoreActive) {
+          if (items.some(item => !upload.isPending(item.log.logId))) return;
+          if (items[0]?.restoredFromCache) {
+            await this.reconcileCachedParts(items, progress, epoch);
+            if (!current() || expired) return;
+          }
+          // Never buffer an incomplete group as fresh admissions.
+          if (items.some(item => !this.index.has(item.log.logId))) return;
+        }
+        for (const item of items) {
+          if (!current() || expired || !upload.isPending(item.log.logId)) return;
+          const meta = this.index.get(item.log.logId);
+          if (meta && meta.capturedAt !== item.log.timestamp) return;
+          if (!this.ownsSnapshot(item)) {
+            const deadline = Math.max(item.nextAttemptAt ?? 0, item.parkedUntil ?? 0);
+            await this.persist(item.log, item.priority, {
+              notBefore: deadline || undefined,
+              serverNotBefore: item.serverNotBefore,
+              parkCount: item.parkCount,
+              lastRetryReason: item.lastRetryReason,
+            });
+          }
+          if (!current() || expired) return;
+          // A stale emergency copy must not shorten the committed retry deadline.
+          if (meta?.notBefore) item.nextAttemptAt = Math.max(item.nextAttemptAt ?? 0, meta.notBefore);
+          if (meta?.serverNotBefore) item.serverNotBefore = Math.max(item.serverNotBefore ?? 0, meta.serverNotBefore);
+        }
+      });
+    };
+    // Bound storage latency separately from the network timeout. A late write
+    // still runs through the serialized terminal-intent checks and deletion.
+    try {
+      await Promise.race([commit(), new Promise<void>(resolve => {
+        timer = setTimeout(() => { expired = true; resolve(); }, 3000);
+      })]);
+    } catch (error) {
+      this.debug('before-send storage failed:', error);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+    if (!current() || cleared()) return;
+    if (items.every(item => this.ownsSnapshot(item))) {
+      upload[REFRESH_CACHE]?.();
+    } else {
+      try {
+        this.logger?.emit('upload:offline-unavailable', {
+          reason: expired ? 'before-send-timeout' : 'before-send-unavailable',
+        });
+      } catch { /* diagnostic only */ }
+    }
+  }
+
   install(logger: AemeathInterface): void {
     // 同 UploadPlugin：不清墓碑标记的话，复装后 init() 会把刚打开的 store
     // 立刻关掉，backend 永远停在 'initializing'
     this.epoch++;
+    this.preparations.clear();
     this.clearOverflowReplayTimer();
     this.clearDeferredReplayTimer();
     this.clearStorageRetryTimer(true);
@@ -724,6 +855,7 @@ export class OfflinePersistencePlugin implements AemeathPlugin {
     this.recoveryCacheTransfer = [];
     this.deliveredTombstones.clear();
     this.pendingCoordinatedSuccesses.clear();
+    this.pendingPartConfirmations.clear();
     this.preHydrationDeletes.clear();
     this.rejectedPersistSplitIds.clear();
     this.uploadPaused = false;
@@ -739,6 +871,7 @@ export class OfflinePersistencePlugin implements AemeathPlugin {
     this.crossTabStop = null;
     this.chain = Promise.resolve();
     this.ready = null;
+    this.pendingClears = 0;
 
     const crossTabCapability = getCrossTabDeliveryCapability(logger);
     this.options.namespace =
@@ -767,6 +900,13 @@ export class OfflinePersistencePlugin implements AemeathPlugin {
     }
     for (const resource of resources) CLAIMED_OFFLINE_RESOURCES.add(resource);
     this.claimedResources = resources;
+    this.persistence = {
+      beforeSend: this.options.strategy === 'before-send',
+      coordinated: () => this.crossTabStoreActive && this.crossTabReservation !== null,
+      wake: () => this.scheduleReplay(),
+      owns: item => this.ownsSnapshot(item),
+      prepare: items => this.prepareOnce(items),
+    };
 
     // 能力插件必须先安装。资源认领成功后再同步预留恢复权，既不需要给默认路径
     // 额外插入 microtask，也不会在资源冲突的失活实例上接管 Upload cache。
@@ -819,6 +959,22 @@ export class OfflinePersistencePlugin implements AemeathPlugin {
     const purgeRequested = this.purgeEpochs.has(uninstallEpoch);
     const resources = [...this.claimedResources];
     const terminalResources = this.deletionResourceKeys();
+    if (!purgeRequested && !this.crossTabStoreActive && this.pendingPartConfirmations.size) {
+      const resource = terminalResources[0];
+      const interrupted: InterruptedConfirmation[] = [];
+      for (const id of this.pendingPartConfirmations) {
+        const meta = this.index.get(id);
+        if (!meta) continue;
+        const { logId, capturedAt, storedAt, splitId } = meta;
+        interrupted.push({ logId, capturedAt, storedAt, splitId });
+      }
+      if (resource && interrupted.length) {
+        INTERRUPTED_CONFIRMATIONS.set(resource, interrupted);
+        // Bound abandoned stores even when an application rotates keys.
+        if (INTERRUPTED_CONFIRMATIONS.size > 32)
+          INTERRUPTED_CONFIRMATIONS.delete(INTERRUPTED_CONFIRMATIONS.keys().next().value!);
+      }
+    }
     const host = logger ?? this.logger;
     const upload = this.getUploadPlugin();
     const wasCrossTabReserved = this.crossTabReservation !== null;
@@ -851,6 +1007,7 @@ export class OfflinePersistencePlugin implements AemeathPlugin {
     }
 
     this.epoch++;
+    this.preparations.clear();
     this.destroyed = true;
     this.clearOverflowReplayTimer();
     this.clearDeferredReplayTimer();
@@ -1005,6 +1162,7 @@ export class OfflinePersistencePlugin implements AemeathPlugin {
     this.pendingPersists = [];
     this.deliveredTombstones.clear();
     this.pendingCoordinatedSuccesses.clear();
+    this.pendingPartConfirmations.clear();
     this.logger = null;
   }
 
@@ -1012,30 +1170,39 @@ export class OfflinePersistencePlugin implements AemeathPlugin {
 
   /** 当前后端、待补传条数、占用字节与各类计数 */
   getStatus(): OfflinePersistenceStatus {
-    const persistedItems: OfflinePersistenceStatus['items'] = Array.from(
-      this.index.values(),
-      (meta) => ({
+    const persistedItems: OfflinePersistenceStatus['items'] = [];
+    for (const meta of this.index.values()) {
+      if (meta.partDelivered) continue;
+      persistedItems.push({
         logId: meta.logId,
         capturedAt: meta.capturedAt,
         state: this.inFlight.has(meta.logId)
           ? ('replaying' as const)
           : ('persisted' as const),
-      }),
-    );
+      });
+    }
     const bufferedItems: OfflinePersistenceStatus['items'] =
       this.pendingPersists.map((item) => ({
         logId: item.log.logId,
         capturedAt: item.log.timestamp,
         state: 'buffering' as const,
       }));
+    if (this.preparations.size) {
+      const bufferedIds = new Set(bufferedItems.map(item => item.logId));
+      for (const { log } of this.preparations.keys()) {
+        if (this.index.has(log.logId) || bufferedIds.has(log.logId)) continue;
+        bufferedItems.push({ logId: log.logId, capturedAt: log.timestamp, state: 'buffering' });
+        bufferedIds.add(log.logId);
+      }
+    }
     return {
       backend: !this.hydrated
         ? 'initializing'
         : this.storageOperational
           ? (this.store?.backend ?? 'noop')
           : 'noop',
-      pending: this.index.size,
-      buffered: this.pendingPersists.length,
+      pending: persistedItems.length,
+      buffered: bufferedItems.length,
       bytes: this.totalBytes,
       replaying: this.inFlight.size,
       quotaDrops: this.stats.quotaDrops,
@@ -1185,6 +1352,24 @@ export class OfflinePersistencePlugin implements AemeathPlugin {
   /** 清空所有持久副本 */
   async clear(): Promise<void> {
     const epoch = this.epoch;
+    if (!this.isEpoch(epoch)) return;
+    // Hydration can run a replay before ready resolves. Fence it synchronously
+    // so records from disk cannot appear after we capture the pre-clear owners.
+    this.pendingClears++;
+    this.clearGeneration++;
+    try {
+      await this.clearCurrentInstallation(epoch);
+    } finally {
+      if (this.isEpoch(epoch)) {
+        this.pendingClears--;
+        if (this.pendingClears === 0 && this.index.size > 0) this.scheduleReplay();
+      }
+    }
+  }
+
+  private async clearCurrentInstallation(epoch: number): Promise<void> {
+    const upload = this.persistence?.beforeSend ? this.getUploadPlugin() : null;
+    const owners = upload?.[PENDING_LOGS]?.();
     await this.ready;
     if (!this.isEpoch(epoch)) return;
     await this.enqueueOp(async () => {
@@ -1203,12 +1388,22 @@ export class OfflinePersistencePlugin implements AemeathPlugin {
       this.index.clear();
       this.inFlight.clear();
       this.pendingPersists = [];
+      for (const log of owners ?? []) upload?.[CLEARED_LOGS]?.add(log);
       this.deliveredTombstones.clear();
+      this.pendingPartConfirmations.clear();
       this.preHydrationDeletes.clear();
       this.rejectedPersistSplitIds.clear();
       this.totalBytes = 0;
       this.clearStorageRetryTimer(true);
       this.crossTabStoreCleared?.();
+      // A stale snapshot can outlive its last live owner. Verify removal even
+      // when there is no remaining in-memory work at the time of clear().
+      if (this.isEpoch(epoch) && upload) {
+        if (this.getUploadPlugin() !== upload) {
+          throw new Error('Upload plugin changed during offline clear');
+        }
+        upload[REFRESH_CACHE]?.(true);
+      }
     }, true);
   }
 
@@ -1217,20 +1412,21 @@ export class OfflinePersistencePlugin implements AemeathPlugin {
     const active = this.store;
     if (active && active.backend !== 'noop') await active.clear();
     if (!this.isEpoch(epoch)) return;
-    if (this.options.storage === 'localstorage') return;
     const platform = this.logger?.platform;
     if (!platform)
       throw new Error(
         'platform unavailable while clearing offline persistence',
       );
 
-    const targets: Array<'indexeddb' | 'localstorage'> = [
-      'indexeddb',
-      'localstorage',
-    ];
+    // A failed startup probe leaves a noop backend even when existing KV
+    // records can be read and removed. Only touch resources we claimed.
+    const targets: Array<'indexeddb' | 'localstorage'> =
+      this.options.storage === 'localstorage' ? ['localstorage'] : ['indexeddb', 'localstorage'];
     for (const preference of targets) {
       if (!this.isEpoch(epoch)) return;
       if (active?.backend === preference) continue;
+      const resource = preference === 'indexeddb' ? `idb:${this.options.dbName}` : `kv:${this.options.key}`;
+      if (!this.claimedResources.includes(resource)) throw new Error('Unclaimed offline resource');
       if (preference === 'indexeddb') {
         try {
           if (typeof indexedDB === 'undefined' || indexedDB === null) continue;
@@ -1239,7 +1435,7 @@ export class OfflinePersistencePlugin implements AemeathPlugin {
         }
       }
       const dormant =
-        this.crossTabStoreActive && this.crossTabStoreFactory
+        preference === 'indexeddb' && this.crossTabStoreActive && this.crossTabStoreFactory
           ? await this.crossTabStoreFactory({
               preference,
               platform,
@@ -1254,10 +1450,12 @@ export class OfflinePersistencePlugin implements AemeathPlugin {
               dbName: this.options.dbName,
               keyPrefix: this.options.key,
               allowFallback: false,
+              forPurge: true,
             });
       try {
         if (!this.isEpoch(epoch)) return;
-        if (dormant.backend === preference) await dormant.clear();
+        if (dormant.backend !== preference) throw new Error('offline clear backend unavailable');
+        await dormant.clear();
       } finally {
         dormant.close();
       }
@@ -1598,6 +1796,23 @@ export class OfflinePersistencePlugin implements AemeathPlugin {
         this.pendingPersists = [];
         return;
       }
+      if (!this.crossTabStoreActive && this.storageOperational && this.store) {
+        const resource = backendResourceKeys(this.options, this.store.backend)[0];
+        const interrupted = resource && INTERRUPTED_CONFIRMATIONS.get(resource);
+        if (resource && interrupted) {
+          INTERRUPTED_CONFIRMATIONS.delete(resource);
+          for (const part of interrupted) {
+            const meta = this.index.get(part.logId);
+            if (meta && !meta.partDelivered && meta.splitId != null && meta.splitId === part.splitId &&
+                meta.capturedAt === part.capturedAt && meta.storedAt === part.storedAt) {
+              meta.partDelivered = true;
+              this.pendingPartConfirmations.add(part.logId);
+            }
+          }
+          await this.retryPartConfirmations(epoch);
+          if (!this.isEpoch(epoch)) return;
+        }
+      }
       this.stageRecoveryCacheTransfer();
       await this.drainPendingPersists(epoch);
       this.finalizeRecoveryCacheTransfer(false);
@@ -1721,6 +1936,8 @@ export class OfflinePersistencePlugin implements AemeathPlugin {
           }
           migrated = {
             ...current,
+            partDelivered: current.partDelivered || secondary.partDelivered,
+            confirmedParts: current.confirmedParts ?? secondary.confirmedParts,
             storedAt: Math.min(current.storedAt, secondary.storedAt),
             priority: Math.max(current.priority, secondary.priority),
             replayAttempts: Math.max(
@@ -1777,7 +1994,7 @@ export class OfflinePersistencePlugin implements AemeathPlugin {
     const reason = payload['reason'] as UploadDropReason | undefined;
     if (!log || !reason) return;
 
-    // Upload 队列镜像过期只说明那份 1h cache 不再有效，不能删除 OfflinePlugin
+    // Upload 队列镜像过期只说明那份应急缓存 不再有效，不能删除 OfflinePlugin
     // 自己仍在 7d TTL 内的可靠副本。Offline 自己的 TTL 清理由 replay/hydrate 完成。
     if (reason === 'cache-expired' && payload['source'] === 'upload-cache')
       return;
@@ -1820,7 +2037,17 @@ export class OfflinePersistencePlugin implements AemeathPlugin {
         try {
           // hydrate 尚未完成或 loadMeta 失败时，磁盘可能有记录而内存索引为空。
           // safeDelete 会保留跨 remount 的删除意图，不能以 index.has 为前置条件。
+          const epoch = this.epoch;
+          const splitId = this.index.get(logId)?.splitId;
           await this.safeDelete(logId);
+          if (splitId != null && this.isEpoch(epoch)) {
+            for (const meta of this.index.values()) {
+              if (!this.isEpoch(epoch)) return;
+              // A terminal refusal also cancels siblings still being read for replay.
+              if (meta.splitId === splitId && (meta.partDelivered ||
+                  (reason === 'no-retry' && !this.crossTabStoreActive))) await this.safeDelete(meta.logId);
+            }
+          }
         } finally {
           this.deliveredTombstones.delete(logId);
         }
@@ -1935,6 +2162,86 @@ export class OfflinePersistencePlugin implements AemeathPlugin {
     );
   }
 
+  /** Restore confirmation metadata only for the same persisted group. */
+  private async reconcileCachedParts(
+    items: readonly QueueSnapshot[], progress: readonly ConfirmedPart[], epoch: number,
+  ): Promise<void> {
+    const splitId = progress[0]!.splitId;
+    const members = [...this.index.values()].filter(meta => meta.splitId === splitId);
+    if (!members.length) {
+      // Capacity can recover between exits. Import only the remaining payloads
+      // and their validated coordinates as one transaction.
+      if (items.length + progress.length !== progress[0]!.splitTotal ||
+          items.some(item => this.index.has(item.log.logId) || this.hasTerminalIntent(item.log.logId)) ||
+          progress.some(part => this.index.has(part.logId))) return;
+      await this.persistAtomicSplitGroup(items.map(item => ({
+        log: item.log, priority: item.priority, state: {
+          notBefore: Math.max(item.nextAttemptAt ?? 0, item.parkedUntil ?? 0) || undefined,
+          serverNotBefore: item.serverNotBefore, parkCount: item.parkCount,
+          lastRetryReason: item.lastRetryReason,
+        },
+      })), splitId, epoch, progress);
+      return;
+    }
+    if (items.some(item => this.index.get(item.log.logId)?.capturedAt !== item.log.timestamp ||
+        this.index.get(item.log.logId)?.splitId !== splitId)) return;
+    const records: OfflineRecord[] = [];
+    for (const member of members) {
+      const record = await this.safeGet(member.logId);
+      if (!this.isEpoch(epoch) || !record || record.splitId !== splitId) return;
+      records.push(record);
+    }
+    const saved = validateSplitProgress(records, splitId);
+    if (!saved) return;
+    for (const member of members) member.cachedProgress = saved;
+    for (const part of progress) {
+      const record = records.find(row => row.logId === part.logId);
+      if (!record || record.partDelivered || record.capturedAt !== part.capturedAt ||
+          Number(record.log.tags?.splitIndex) !== part.splitIndex ||
+          Number(record.log.tags?.splitTotal) !== part.splitTotal ||
+          this.pendingPartConfirmations.has(part.logId)) continue;
+      await this.confirmPart(part.logId, splitId, epoch);
+      if (!this.isEpoch(epoch)) return;
+    }
+  }
+
+  // Retain the complete group for validation, but never repeat a network
+  // attempt to repair a failed local acknowledgement.
+  private async confirmPart(logId: string, splitId: string, epoch: number): Promise<void> {
+    const meta = this.index.get(logId);
+    if (!this.isEpoch(epoch) || !meta || meta.splitId !== splitId) return;
+    meta.partDelivered = true;
+    const members = [...this.index.values()].filter(entry => entry.splitId === splitId);
+    if (members.every(entry => entry.partDelivered)) {
+      for (const member of members) {
+        if (!this.isEpoch(epoch)) return;
+        await this.safeDelete(member.logId);
+      }
+      return;
+    }
+    this.pendingPartConfirmations.add(logId);
+    try {
+      const record = await this.safeGet(logId);
+      if (!this.isEpoch(epoch) || !this.store || this.index.get(logId) !== meta) return;
+      if (!record || record.splitId !== splitId || record.capturedAt !== meta.capturedAt) {
+        this.pendingPartConfirmations.delete(logId);
+        this.removeFromIndex(logId);
+        return;
+      }
+      await this.store.put({ ...record, partDelivered: true });
+      if (!this.isEpoch(epoch)) return;
+      this.pendingPartConfirmations.delete(logId);
+    } catch (error) {
+      if (!this.isEpoch(epoch)) return;
+      this.debug('failed to persist split confirmation:', error);
+      this.armStorageRetryWake();
+      try { this.logger?.emit('upload:offline-unavailable', { reason: 'split-confirmation-failed' }); }
+      catch { /* reporting must not invalidate an acknowledgement */ }
+    } finally {
+      if (this.isEpoch(epoch)) this.getUploadPlugin()?.[REFRESH_CACHE]?.();
+    }
+  }
+
   private handleSuccess(payload: Record<string, unknown>): void {
     // The external durable producer retains the only authoritative copy.
     if (payload['source'] === 'durable-observation') return;
@@ -1962,6 +2269,29 @@ export class OfflinePersistencePlugin implements AemeathPlugin {
       );
       this.pendingCoordinatedSuccesses.add(logId);
       this.enqueueOp(() => this.commitCoordinatedSuccess(logId));
+      return;
+    }
+    const splitId = getSplitId(log);
+    // A legacy success arriving during a storage scan may invalidate the
+    // group. Start partial replay only with proof or a live sibling owner.
+    const upload = splitId !== undefined ? this.getUploadPlugin() : undefined;
+    if (splitId !== undefined && this.index.get(logId)?.splitId === splitId &&
+        (this.options.strategy === 'before-send' || this.index.get(logId)?.cachedProgress?.length ||
+          [...this.index.values()].some(meta => meta.splitId === splitId &&
+            (meta.partDelivered || (meta.logId !== logId && upload?.isPending(meta.logId)))))) {
+      const epoch = this.epoch;
+      this.inFlight.delete(logId);
+      this.deliveredTombstones.add(logId);
+      this.pendingPartConfirmations.add(logId);
+      this.pendingPersists = this.pendingPersists.filter(p => p.log.logId !== logId);
+      this.enqueueOp(async () => {
+        try {
+          await this.confirmPart(logId, splitId, epoch);
+        } finally {
+          if (this.isEpoch(epoch)) this.deliveredTombstones.delete(logId);
+        }
+      });
+      this.scheduleReplay();
       return;
     }
     // 必须在 enqueueOp 之外完成，否则已排队的 replay / 稍后的 pending flush
@@ -2106,10 +2436,12 @@ export class OfflinePersistencePlugin implements AemeathPlugin {
             (candidate) => candidate.log.logId === item.log.logId,
           ) === offset,
       );
+      const epoch = this.epoch;
       for (const victim of victims) {
-        if (reason === 'storage-quota') this.stats.quotaDrops++;
+        if (!this.isEpoch(epoch)) return;
         this.reportDrop(victim.log, reason);
       }
+      if (this.isEpoch(epoch) && reason === 'storage-quota') this.stats.quotaDrops += victims.length;
       return;
     }
     if (index === -1) {
@@ -2191,7 +2523,7 @@ export class OfflinePersistencePlugin implements AemeathPlugin {
     state?: PersistStateUpdate,
   ): Promise<void> {
     const epoch = this.epoch;
-    if (!this.isEpoch(epoch)) return;
+    if (!this.isEpoch(epoch) || this.getUploadPlugin()?.[CLEARED_LOGS]?.has(log)) return;
     if (!this.hydrated) {
       this.bufferPersist(log, priority, state);
       return;
@@ -2212,9 +2544,10 @@ export class OfflinePersistencePlugin implements AemeathPlugin {
     if (!this.store) return;
     if (this.store.backend === 'noop') return;
     if (
-      this.crossTabStoreActive &&
       splitId !== undefined &&
-      !this.index.has(log.logId)
+      !this.index.has(log.logId) &&
+      (this.crossTabStoreActive || this.options.strategy === 'before-send' ||
+        this.getUploadPlugin()?.[SPLIT_PROGRESS]?.(log)?.length)
     ) {
       // Coordinated recovery may observe this database from another tab at any
       // transaction boundary.  Buffer a fresh split until every coordinate is
@@ -2382,7 +2715,7 @@ export class OfflinePersistencePlugin implements AemeathPlugin {
       }
     }
 
-    if (!this.isEpoch(epoch)) return;
+    if (!this.isEpoch(epoch) || this.hasTerminalIntent(record.logId)) return;
     this.setIndexedRecord(record);
     const backend = this.store.backend;
     if (backend === 'indexeddb' || backend === 'localstorage') {
@@ -2398,6 +2731,7 @@ export class OfflinePersistencePlugin implements AemeathPlugin {
         this.debug('delivery:persisted listener failed:', err);
       }
     }
+    this.getUploadPlugin()?.[REFRESH_CACHE]?.();
     this.crossTabWake?.('persisted');
   }
 
@@ -2430,18 +2764,27 @@ export class OfflinePersistencePlugin implements AemeathPlugin {
         (item) => getSplitId(item.log) !== splitId,
       );
       this.rememberRejectedPersistSplit(splitId, 'storage-rejected');
-      for (const member of members)
+      for (const member of members) {
+        if (!this.isEpoch(epoch)) return;
         this.reportDrop(member.log, 'storage-rejected');
+      }
       return;
     }
-    if (members.length < expectedTotal) return;
-    if (members.length !== expectedTotal) {
+    const progress = !this.crossTabStoreActive && members.length < expectedTotal
+      ? this.getUploadPlugin()?.[SPLIT_PROGRESS]?.(members[0]!.log) : undefined;
+    if (members.length + (progress?.length ?? 0) < expectedTotal) return;
+    if (members.length > expectedTotal || (progress && !validateSplitProgress(
+      members.map((item, i) => ({ log: item.log, confirmedParts: i === 0 ? progress : undefined })),
+      splitId,
+    ))) {
       this.pendingPersists = this.pendingPersists.filter(
         (item) => getSplitId(item.log) !== splitId,
       );
       this.rememberRejectedPersistSplit(splitId, 'storage-rejected');
-      for (const member of members)
+      for (const member of members) {
+        if (!this.isEpoch(epoch)) return;
         this.reportDrop(member.log, 'storage-rejected');
+      }
       return;
     }
 
@@ -2451,7 +2794,7 @@ export class OfflinePersistencePlugin implements AemeathPlugin {
     this.pendingPersists = this.pendingPersists.filter(
       (item) => getSplitId(item.log) !== splitId,
     );
-    await this.persistAtomicSplitGroup(ordered, splitId, epoch);
+    await this.persistAtomicSplitGroup(ordered, splitId, epoch, progress);
   }
 
   private async persistAtomicSplitGroup(
@@ -2462,6 +2805,7 @@ export class OfflinePersistencePlugin implements AemeathPlugin {
     }[],
     splitId: string,
     epoch: number,
+    progress?: readonly ConfirmedPart[],
   ): Promise<void> {
     if (!this.isEpoch(epoch) || !this.store || this.store.backend === 'noop')
       return;
@@ -2469,15 +2813,19 @@ export class OfflinePersistencePlugin implements AemeathPlugin {
     const records: OfflineRecord[] = [];
     let totalBytes = 0;
     for (const member of members) {
-      const bytes = jsonBytes(member.log);
+      const confirmedParts = records.length === 0 ? progress : undefined;
+      const bytes = jsonBytes(member.log) + (confirmedParts ? jsonBytes({ confirmedParts }) : 0);
       if (!Number.isFinite(bytes)) {
         this.rememberRejectedPersistSplit(splitId, 'storage-rejected');
-        for (const item of members)
+        for (const item of members) {
+          if (!this.isEpoch(epoch)) return;
           this.reportDrop(item.log, 'storage-rejected');
+        }
         return;
       }
       totalBytes += bytes;
       records.push({
+        ...(confirmedParts ? { confirmedParts } : {}),
         logId: member.log.logId,
         storedAt,
         capturedAt: member.log.timestamp,
@@ -2505,9 +2853,10 @@ export class OfflinePersistencePlugin implements AemeathPlugin {
     ): void => {
       this.rememberRejectedPersistSplit(splitId, reason);
       for (const member of members) {
-        if (reason === 'storage-quota') this.stats.quotaDrops++;
+        if (!this.isEpoch(epoch)) return;
         this.reportDrop(member.log, reason);
       }
+      if (this.isEpoch(epoch) && reason === 'storage-quota') this.stats.quotaDrops += members.length;
     };
     if (records.length > this.maxEntries || totalBytes > this.maxTotalBytes) {
       rejectGroup('storage-quota');
@@ -2522,7 +2871,9 @@ export class OfflinePersistencePlugin implements AemeathPlugin {
         records.length,
       );
     } catch (error) {
+      if (!this.isEpoch(epoch)) return;
       for (const member of members) {
+        if (!this.isEpoch(epoch)) return;
         this.bufferPersist(member.log, member.priority, member.state);
       }
       this.armStorageRetryWake();
@@ -2548,42 +2899,45 @@ export class OfflinePersistencePlugin implements AemeathPlugin {
           epoch,
           splitId,
         );
-        if (evicted > 0 && this.isEpoch(epoch)) {
-          try {
-            committedRecords = await commit();
-          } catch (retryError) {
-            if (isQuotaError(retryError)) rejectGroup('storage-quota');
-            else if (isPermanentRecordError(retryError))
-              rejectGroup('storage-rejected');
-            else {
-              for (const member of members) {
-                this.bufferPersist(member.log, member.priority, member.state);
-              }
-              this.armStorageRetryWake();
-            }
-          }
-        } else {
+        if (!this.isEpoch(epoch)) return;
+        if (!evicted) {
           rejectGroup('storage-quota');
+          return;
+        }
+        try {
+          committedRecords = await commit();
+        } catch (retryError) {
+          if (!this.isEpoch(epoch)) return;
+          if (isQuotaError(retryError)) rejectGroup('storage-quota');
+          else if (isPermanentRecordError(retryError)) rejectGroup('storage-rejected');
+          else {
+            for (const member of members) this.bufferPersist(member.log, member.priority, member.state);
+            this.armStorageRetryWake();
+          }
+          return;
+        }
+      } else {
+        if (isPermanentRecordError(error)) rejectGroup('storage-rejected');
+        else {
+          for (const member of members) this.bufferPersist(member.log, member.priority, member.state);
+          this.armStorageRetryWake();
         }
         return;
       }
-      if (isPermanentRecordError(error)) {
-        rejectGroup('storage-rejected');
-        return;
-      }
-      for (const member of members) {
-        this.bufferPersist(member.log, member.priority, member.state);
-      }
-      this.armStorageRetryWake();
-      return;
     }
     if (!this.isEpoch(epoch)) return;
     const backend = this.store.backend;
-    for (const record of committedRecords) this.setIndexedRecord(record);
+    for (const record of committedRecords) {
+      if (!this.hasTerminalIntent(record.logId)) {
+        this.setIndexedRecord(record);
+        if (progress) this.index.get(record.logId)!.cachedProgress = progress;
+      }
+    }
     // Publish observability only after the entire in-memory index mirrors the
     // already-committed transaction. A synchronous listener must never observe
     // half of a split group.
-    for (const record of records) {
+    for (const record of committedRecords) {
+      if (!this.isEpoch(epoch) || this.hasTerminalIntent(record.logId)) continue;
       try {
         this.getUploadPlugin()?.[PERSISTED]?.(record.logId);
         this.logger?.emit('delivery:persisted', {
@@ -2596,6 +2950,7 @@ export class OfflinePersistencePlugin implements AemeathPlugin {
         this.debug('delivery:persisted listener failed:', error);
       }
     }
+    this.getUploadPlugin()?.[REFRESH_CACHE]?.();
     this.crossTabWake?.('persisted-split');
   }
 
@@ -2651,6 +3006,13 @@ export class OfflinePersistencePlugin implements AemeathPlugin {
         meta.splitId === protectedSplitId
       ) {
         continue;
+      }
+      if (this.options.strategy === 'before-send') {
+        const upload = this.getUploadPlugin();
+        if (upload && (upload.isPending(meta.logId) || (meta.splitId != null &&
+            [...this.index.values()].some(other => other.splitId === meta.splitId && upload.isPending(other.logId))))) {
+          continue;
+        }
       }
       const n = await this.deleteSplitGroup(meta.logId, 'storage-quota');
       if (!this.isEpoch(epoch)) return evicted;
@@ -2779,7 +3141,7 @@ export class OfflinePersistencePlugin implements AemeathPlugin {
       return removed.length;
     }
     for (const id of memberIds) await this.safeDelete(id);
-    for (const record of records) this.reportDrop(record.log, reason);
+    for (const record of records) if (!record.partDelivered) this.reportDrop(record.log, reason);
     return memberIds.length;
   }
 
@@ -2806,12 +3168,17 @@ export class OfflinePersistencePlugin implements AemeathPlugin {
     const coordination = this.crossTabCoordination;
     const upload = this.getUploadPlugin();
     const epoch = this.epoch;
+    const generation = this.clearGeneration;
+    // A coordinated scan runs outside the operation chain. Its old reads
+    // may return after clear has already finished and released the fence.
+    const current = () => this.isEpoch(epoch) && this.pendingClears === 0 &&
+      generation === this.clearGeneration;
     if (
       !store ||
       !coordination ||
       !upload ||
       this.uploadPaused ||
-      !this.isEpoch(epoch) ||
+      !current() ||
       !this.storageOperational
     ) {
       return [];
@@ -2819,9 +3186,9 @@ export class OfflinePersistencePlugin implements AemeathPlugin {
 
     // 让本标签已经排队的 put/delete 先落定，再用跨标签共享存储重建候选快照。
     await this.chain.catch(() => undefined);
-    if (!this.isEpoch(epoch)) return [];
+    if (!current()) return [];
     const metas = await store.loadMeta();
-    if (!this.isEpoch(epoch)) return [];
+    if (!current()) return [];
     const refreshed = new Map<string, RuntimeOfflineRecordMeta>();
     let refreshedBytes = 0;
     for (const meta of metas) {
@@ -2868,6 +3235,7 @@ export class OfflinePersistencePlugin implements AemeathPlugin {
     let earliestWake = Number.POSITIVE_INFINITY;
     const candidates: string[][] = [];
     for (const [key, group] of grouped) {
+      if (!current()) return [];
       const expired = group.every(
         (meta) =>
           meta.storedAt > now + 5 * 60 * 1000 ||
@@ -2880,6 +3248,7 @@ export class OfflinePersistencePlugin implements AemeathPlugin {
           now,
           this.options.ttl,
         );
+        if (!current()) return [];
         if (removed.length > 0) {
           for (const record of removed) {
             this.removeFromIndex(record.logId);
@@ -2909,6 +3278,7 @@ export class OfflinePersistencePlugin implements AemeathPlugin {
         let missing = false;
         for (const meta of group) {
           const record = await store.get(meta.logId);
+          if (!current()) return [];
           if (!record) {
             missing = true;
             break;
@@ -2930,6 +3300,7 @@ export class OfflinePersistencePlugin implements AemeathPlugin {
             this.options.namespace,
             splitId,
           );
+          if (!current()) return [];
           const totals = new Set(
             records.map((record) => Number(record.log.tags?.splitTotal)),
           );
@@ -2968,7 +3339,9 @@ export class OfflinePersistencePlugin implements AemeathPlugin {
               const first = group[0];
               if (first) {
                 this.enqueueOp(async () => {
+                  if (!current()) return;
                   await this.deleteSplitGroup(first.logId, 'storage-rejected');
+                  if (!current()) return;
                   await coordination.clearSplitProgress(
                     this.options.namespace,
                     splitId,
@@ -3014,6 +3387,7 @@ export class OfflinePersistencePlugin implements AemeathPlugin {
       room -= group.length;
       batchRoom = Math.max(0, batchRoom - group.length);
     }
+    if (!current()) return [];
     if (earliestWake !== Number.POSITIVE_INFINITY)
       this.armDeferredReplayWake(earliestWake);
     return candidates;
@@ -3023,7 +3397,7 @@ export class OfflinePersistencePlugin implements AemeathPlugin {
     deliveries: readonly OfflineCrossTabClaim[],
   ): Promise<void> {
     const upload = this.getUploadPlugin();
-    if (!upload) {
+    if (!upload || this.pendingClears) {
       await Promise.all(
         deliveries.map(({ receipt }) =>
           receipt.retry({
@@ -3157,11 +3531,22 @@ export class OfflinePersistencePlugin implements AemeathPlugin {
     }
   }
 
+  private async retryPartConfirmations(epoch: number): Promise<void> {
+    for (const logId of [...this.pendingPartConfirmations]) {
+      const splitId = this.index.get(logId)?.splitId;
+      if (splitId != null) await this.confirmPart(logId, splitId, epoch);
+      else this.pendingPartConfirmations.delete(logId);
+      if (!this.isEpoch(epoch)) return;
+    }
+  }
+
   /** 短暂读写故障后的统一恢复入口：先重放写意图，再恢复补传扫描。 */
   private scheduleStorageRetry(): void {
     const epoch = this.epoch;
     this.enqueueOp(async () => {
       try {
+        await this.retryPartConfirmations(epoch);
+        if (!this.isEpoch(epoch)) return;
         for (const logId of [...this.pendingCoordinatedSuccesses]) {
           await this.commitCoordinatedSuccess(logId);
           if (!this.isEpoch(epoch)) return;
@@ -3181,6 +3566,7 @@ export class OfflinePersistencePlugin implements AemeathPlugin {
         if (
           this.pendingPersists.length === 0 &&
           this.pendingCoordinatedSuccesses.size === 0 &&
+          this.pendingPartConfirmations.size === 0 &&
           !hasPendingRecordDeletes(this.deletionResourceKeys())
         ) {
           this.clearStorageRetryTimer(true);
@@ -3207,6 +3593,7 @@ export class OfflinePersistencePlugin implements AemeathPlugin {
         if (
           this.pendingPersists.length === 0 &&
           this.pendingCoordinatedSuccesses.size === 0 &&
+          this.pendingPartConfirmations.size === 0 &&
           !hasPendingRecordDeletes(this.deletionResourceKeys())
         ) {
           this.clearStorageRetryTimer(true);
@@ -3278,7 +3665,7 @@ export class OfflinePersistencePlugin implements AemeathPlugin {
 
   private async replay(): Promise<void> {
     const epoch = this.epoch;
-    if (!this.isEpoch(epoch)) return;
+    if (!this.isEpoch(epoch) || this.pendingClears) return;
     if (!this.store || this.store.backend === 'noop') return;
     if (!this.storageOperational) return;
     if (this.index.size === 0) return;
@@ -3426,18 +3813,15 @@ export class OfflinePersistencePlugin implements AemeathPlugin {
         }
         continue;
       }
-      if (
-        groupKey.startsWith('split:') &&
-        members.length > 0 &&
-        !isCompleteSplitGroup(
-          members.map((member) => member.record),
-          groupKey.slice(6),
-        )
-      ) {
-        // 旧版本、崩溃中断或 hydrate 淘汰都可能只留下部分分片。缺任何一片时
-        // 后端都无法重组，继续上传只会制造不可恢复的孤儿数据。
-        await this.deleteSplitGroup(members[0]!.meta.logId, 'storage-rejected');
-        continue;
+      if (groupKey.startsWith('split:') && members.length > 0) {
+        const progress = validateSplitProgress(members.map(member => member.record), groupKey.slice(6));
+        if (progress) {
+          for (const member of members) member.meta.cachedProgress = progress;
+        } else {
+          // A lost coordinate without matching proof is still an invalid group.
+          await this.deleteSplitGroup(members[0]!.meta.logId, 'storage-rejected');
+          continue;
+        }
       }
       if (members.length > 0) groups.set(groupKey, members);
     }
@@ -3504,8 +3888,35 @@ export class OfflinePersistencePlugin implements AemeathPlugin {
     }
     if (deferredForCapacity) this.armOverflowReplayWake();
 
+    const resumed = new Set<string>();
     for (const { meta, record } of candidates) {
-      if (!this.isEpoch(epoch) || this.getUploadPlugin() !== upload) return;
+      if (!this.isEpoch(epoch) || this.pendingClears || this.getUploadPlugin() !== upload) return;
+      if (meta.splitId != null) {
+        const group = groups.get('split:' + meta.splitId);
+        if (group && (meta.cachedProgress?.length ||
+            group.some(member => member.meta.partDelivered || member.record.partDelivered))) {
+          if (resumed.has(meta.splitId)) continue;
+          resumed.add(meta.splitId);
+          const remaining = group.filter(member => !member.meta.partDelivered && !member.record.partDelivered);
+          const confirmed = group.filter(member => member.meta.partDelivered || member.record.partDelivered)
+            .map(({ record }) => ({
+              logId: record.logId, capturedAt: record.capturedAt, splitId: meta.splitId!,
+              splitIndex: Number(record.log.tags?.splitIndex), splitTotal: Number(record.log.tags?.splitTotal),
+            }));
+          if (meta.cachedProgress) confirmed.push(...meta.cachedProgress);
+          if (!remaining.length) {
+            for (const member of group) {
+              if (!this.isEpoch(epoch)) return;
+              await this.safeDelete(member.meta.logId);
+            }
+          } else if (upload[RESTORE_SPLIT]?.(remaining.map(member => ({
+            log: this.markAsReplay(member.record), priority: member.meta.priority,
+          })), confirmed)) {
+            for (const member of remaining) this.inFlight.set(member.meta.logId, now);
+          }
+          continue;
+        }
+      }
       this.inFlight.set(meta.logId, now);
       upload.requeue(this.markAsReplay(record), {
         source: OFFLINE_REPLAY_SOURCE,
@@ -3640,6 +4051,7 @@ export class OfflinePersistencePlugin implements AemeathPlugin {
   }
 
   private removeFromIndex(logId: string): void {
+    this.pendingPartConfirmations.delete(logId);
     const meta = this.index.get(logId);
     if (!meta) return;
     this.index.delete(logId);
@@ -3660,6 +4072,7 @@ export class OfflinePersistencePlugin implements AemeathPlugin {
       serverNotBefore: record.serverNotBefore,
       parkCount: record.parkCount,
       lastRetryReason: record.lastRetryReason,
+      partDelivered: record.partDelivered,
       ...(('schemaVersion' in record || 'state' in record)
         ? (record as RuntimeOfflineRecordMeta)
         : {}),
@@ -3714,11 +4127,7 @@ export class OfflinePersistencePlugin implements AemeathPlugin {
       await store.put(records[0]!);
       return [records[0]!];
     }
-    const putMany = (
-      store as OfflineStore & {
-        putMany?: (items: readonly OfflineRecord[]) => Promise<void>;
-      }
-    ).putMany;
+    const putMany = store.putMany;
     if (!putMany) {
       throw new Error('offline store does not support atomic group writes');
     }

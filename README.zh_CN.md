@@ -123,6 +123,9 @@ logger.updateContext('userId', '67890');
 同一份数据重复提交且只需一次成功时，可选用 [`custom` 与逐条回执](./docs/zh/13-deduplication.md#多次调用可以共用一次上传时)。
 需要区分一次调用的过滤、内存入队、落盘和送达时，显式安装 [SubmissionPlugin](./docs/zh/15-submission.md)。只看每组总数时监听 `delivery:group` 即可。
 
+**2.15 升级提示**　配置 `upload` 的项目升级后默认采用 `before-send`，在线日志也会在发送前尝试写入本地。已落盘的未确认日志默认保留 7 天，写入完成前的应急缓存默认保留 48 小时。首次发送可能稍晚，请先脱敏并按 `logId` 做服务端幂等处理。
+需要保留旧行为时，首次初始化同时传入 `offlinePersistence: { strategy: 'on-failure' }` 和 `cache: { ttl: 3600000 }`。禁止本地留存时使用 `offlinePersistence: false`。详见[升级、存储预算与降级说明](./docs/zh/11-offline-persistence.md)。
+
 > 💡 **需要更多能力？** 你可以随时通过 `.use()` 追加插件。重复调用 `.use()` 是安全的——已安装的插件不会被重复添加。
 
 ### 浏览器直接使用（无需构建工具）
@@ -162,7 +165,7 @@ logger.updateContext('userId', '67890');
 | `PayloadSanitizePlugin` | 🧼 **默认启用**，清洗附件、拆分超大日志。可[仅关闭大小限制](./docs/zh/10-payload-sanitize.md) | ~2KB |
 | `PayloadCodecPlugin` | 可选，默认不安装。接收端支持后再启用[整包压缩](./docs/zh/14-payload-codec.md) | — |
 | `CrashDetectionPlugin` | 显式 Worker 恢复前页疑似意外终止（[文档](./docs/zh/12-crash-detection.md)），仅可选子入口 | 独立 Worker |
-| `OfflinePersistencePlugin` | 📴 断网期间落盘（IndexedDB），联网后自动补传（[文档](./docs/zh/11-offline-persistence.md)） | ~4KB |
+| `OfflinePersistencePlugin` | 📴 默认发送前尝试落盘，重启或联网后自动补传（[文档](./docs/zh/11-offline-persistence.md)） | ~4KB |
 
 > 想精确控制插件执行顺序？请看 [插件执行顺序](./docs/zh/8-plugin-ordering.md)（priority 字段）。
 
@@ -422,7 +425,7 @@ logger.use(new MyPlugin());
 | **[插件执行顺序](./docs/zh/8-plugin-ordering.md)** | 🧩 通过 `priority` 控制插件执行顺序 |
 | **[`beforeSend` 钩子](./docs/zh/9-before-send.md)** | 🛡️ 全链路最终拦截，用于隐私脱敏 / 过滤 |
 | **[载荷清洗](./docs/zh/10-payload-sanitize.md)** | 🧼 Data URL / Blob 占位、超大日志拆分 |
-| **[断网续传](./docs/zh/11-offline-persistence.md)** | 📴 离线落盘，联网自动补传 |
+| **[断网续传](./docs/zh/11-offline-persistence.md)** | 📴 发送前尝试落盘，重启或联网后补传 |
 | **[去重策略](./docs/zh/13-deduplication.md)** | 同名采样事件的选型、安装与验证 |
 | **[整包压缩](./docs/zh/14-payload-codec.md)** | 插件安装、[压缩后分片与重组](./docs/zh/14-payload-codec.md#压缩后按字节分片)、独立解码与回退 |
 | **[提交回执](./docs/zh/15-submission.md)** | 每次调用的状态、观察期限、重试与组内计数 |

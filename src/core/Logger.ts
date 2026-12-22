@@ -28,6 +28,7 @@ import type {
   DeliveryStatus,
 } from '../types';
 import type { PlatformAdapter } from '../platform/types';
+import { CAPTURE_OWNERSHIP } from '../plugins/offline/QueuePersistence';
 import type { UploadQueueStatus } from '../plugins/UploadPlugin';
 import type { OfflinePersistenceStatus } from '../plugins/OfflinePersistencePlugin';
 import { getSdkSplitId } from '../utils/splitIdentity';
@@ -1076,6 +1077,16 @@ export class AemeathLogger implements AemeathInterface {
 
   public destroy(): void {
     this.destroyed = true;
+    // Offline uninstalls before Upload. Preserve committed ownership while
+    // both plugins are still registered, without changing teardown order.
+    try {
+      const upload = this.getPluginInstance('upload') as
+        | (AemeathPlugin & { [CAPTURE_OWNERSHIP]?: () => void })
+        | undefined;
+      upload?.[CAPTURE_OWNERSHIP]?.();
+    } catch (err) {
+      this.debugWarn('Failed to capture offline ownership during destroy:', err);
+    }
     const pluginNames = this.pluginInstances.slice().reverse().map((p) => p.name);
     for (const name of pluginNames) {
       try {

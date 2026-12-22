@@ -52,12 +52,17 @@ it('stops old listeners and fallback timers before reset and reinjection', async
   expect(JSON.parse(requests[0].body!).errors.map((error: { message: string }) => error.message)).toEqual(['new']);
 });
 it('releases capture listeners after handoff', () => {
-  const add = vi.spyOn(window, 'addEventListener'); const remove = vi.spyOn(window, 'removeEventListener');
+  // A previous partial installation may leave a restored spy with call history.
+  // Match handoff against this injection's listeners only.
+  const add = vi.spyOn(window, 'addEventListener').mockClear();
+  const remove = vi.spyOn(window, 'removeEventListener').mockClear();
   inject(); capture();
   const callback = vi.fn(); win.__flushEarlyErrors__(callback);
   expect(callback).toHaveBeenCalledTimes(1);
   for (const event of ['error', 'unhandledrejection']) {
-    const registration = add.mock.calls.find(args => args[0] === event)!;
+    const current = add.mock.calls.filter(args => args[0] === event);
+    expect(current).toHaveLength(1);
+    const registration = current[0];
     if (registration[2] === undefined) expect(remove).toHaveBeenCalledWith(event, registration[1]);
     else expect(remove).toHaveBeenCalledWith(event, registration[1], registration[2]);
   }

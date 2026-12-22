@@ -375,7 +375,7 @@ describe('opt-in custom delivery identity', () => {
       const receipts: DeliveryReceipt[] = [];
       logger.on('delivery:receipt', event => receipts.push(event));
       logger.use(new UploadPlugin({
-        deduplication: custom, cache, saveOnUnload: false,
+        deduplication: custom, cache, saveOnUnload: true,
         onUpload: async () => ({ success: true }),
       }));
       const offline = new OfflinePersistencePlugin({ storage: 'localstorage', key });
@@ -387,11 +387,16 @@ describe('opt-in custom delivery identity', () => {
       const a = await start();
       a.logger.track('sample');
       a.logger.track('sample');
+      // Capture the real pre-commit snapshot, then simulate a stale copy
+      // surviving alongside the committed record from that same admission.
+      window.dispatchEvent(new Event('pagehide'));
+      const rows = JSON.parse(localStorage.getItem(cache.key)!);
+      expect(rows[0].sharedIds).toHaveLength(2);
       await vi.advanceTimersByTimeAsync(500);
       expect(a.offline.getStatus().pending).toBe(1);
       a.logger.destroy();
-      const rows = JSON.parse(localStorage.getItem(cache.key)!);
-      expect(rows[0].sharedIds).toHaveLength(2);
+      expect(JSON.parse(localStorage.getItem(cache.key) ?? '[]')).toEqual([]);
+      expect(JSON.parse(localStorage.getItem(key + ':r:' + rows[0].log.logId)!).sharedIds).toEqual(rows[0].sharedIds);
       rows[0].cachedAt -= 120_000;
       localStorage.setItem(cache.key, JSON.stringify(rows));
       online.mockReturnValue(true);

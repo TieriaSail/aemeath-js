@@ -113,11 +113,10 @@ is not a drop and has its own `upload:parked` event.
 
 ### 7. Local Cache
 
-- Queue saved to localStorage, auto-restored after page refresh
-- TTL measured from the moment it was written (default 1 hour, configurable)
-- ⚠️ The cache is a **queue mirror**. It only survives page reloads and does **not**
-  provide offline replay — that is what
-  [OfflinePersistencePlugin](./11-offline-persistence.md) is for
+- Since 2.15, standard entry points with `upload` default to `before-send`. Even online requests attempt a local write first. After commit, the [offline plugin](./11-offline-persistence.md) handles recovery with a default retention of 7 days.
+- The emergency cache covers queued, parked, transferring and in-flight records until the offline store takes over. A valid snapshot can recover work if the page closes before a write completes.
+- `cache.ttl` runs from the snapshot write. Entries expire at **48 hours** (`172800000` ms) by default. Set `cache: { ttl: 3600000 }` to keep the previous one-hour window.
+- `cache.enabled: false` disables only the emergency cache. At standard entry points `offlinePersistence: false` disables both stores. A standalone `UploadPlugin` provides only the queue cache.
 
 ---
 
@@ -565,7 +564,7 @@ logger.use(
     cache: {
       enabled: true, // Enable cache
       key: '__logger_queue__', // Cache key
-      ttl: 3600000, // TTL measured from the moment it was written
+      ttl: 172800000, // TTL measured from the moment it was written
     },
 
     // Called when a log is dropped
@@ -595,7 +594,7 @@ logger.use(
 | `queue.suspectedOfflineThreshold` | `number`                                   | `3`                       | Consecutive transport failures before assuming offline (v2.5.0+) |
 | `cache.enabled`                   | `boolean`                                  | `true`                    | Enable cache                                 |
 | `cache.key`                       | `string`                                   | `__logger_upload_queue__` | Cache key                                    |
-| `cache.ttl`                       | `number`                                   | `3600000`                 | Cache TTL from write time (v2.5.0+)          |
+| `cache.ttl`                       | `number`                                   | `172800000`                 | Cache TTL from write time (v2.5.0+)          |
 | `saveOnUnload`                    | `boolean`                                  | `true`                    | Save queue on unload                         |
 
 ### Give each instance its own `cache.key` when a page runs several

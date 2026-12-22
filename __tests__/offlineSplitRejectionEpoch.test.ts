@@ -28,7 +28,8 @@ async function setup(reason: Reason, failRead: boolean, gateRead: boolean) {
     } };
   });
   const logger = new AemeathLogger({ enableConsole: false }); loggers.push(logger);
-  const offline = new OfflinePersistencePlugin({ storage: 'localstorage', key: 'rejection-epoch', maxTotalBytes: 2500 });
+  // Only the per-record policy has a committed sibling to read before a group is complete.
+  const offline = new OfflinePersistencePlugin({ storage: 'localstorage', strategy: gateRead ? 'on-failure' : undefined, key: 'rejection-epoch', maxTotalBytes: 2500 });
   logger.use(offline); await offline.whenReady();
   const drops: string[] = [];
   logger.on('upload:drop', payload => { drops.push((payload as { log: LogEntry }).log.logId); });
@@ -70,7 +71,7 @@ describe('offline split rejection installation boundary', () => {
       };
     });
     const logger = new AemeathLogger({ enableConsole: false }); loggers.push(logger);
-    const offline = new OfflinePersistencePlugin({ storage: 'localstorage', key: 'quota-rejection-epoch' });
+    const offline = new OfflinePersistencePlugin({ storage: 'localstorage', strategy: 'on-failure', key: 'quota-rejection-epoch' });
     logger.use(offline); await offline.whenReady();
     const drops: string[] = [];
     logger.on('upload:drop', payload => { drops.push((payload as { log: LogEntry }).log.logId); });

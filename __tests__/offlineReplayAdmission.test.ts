@@ -14,7 +14,7 @@ function makeUpload() {
     queue: { concurrency: 3, deduplicationDelay: 0 } });
   return { upload, onUpload };
 }
-async function setup(split = false, count = split ? 2 : 1) {
+async function setup(split = false, count = split ? 2 : 1, strategy?: 'on-failure') {
   const create = storeModule.createOfflineStore;
   let armed = false;
   let release!: () => void, entered!: () => void;
@@ -29,7 +29,7 @@ async function setup(split = false, count = split ? 2 : 1) {
     } };
   });
   const logger = new AemeathLogger({ enableConsole: false }); loggers.push(logger);
-  const offline = new OfflinePersistencePlugin({ storage: 'localstorage', key: 'replay-admission' });
+  const offline = new OfflinePersistencePlugin({ storage: 'localstorage', key: 'replay-admission', strategy });
   logger.use(offline); await offline.whenReady();
   const logs: LogEntry[] = Array.from({ length: count }, (_, i) => ({
     logId: `admission-${i + 1}`, message: `admission-${i + 1}`, level: LogLevel.ERROR, timestamp: Date.now(),
@@ -48,8 +48,8 @@ async function finish(run: Awaited<ReturnType<typeof setup>>, upload = run.uploa
 
 describe('offline replay admission after asynchronous reads', () => {
   for (const event of ['success', 'permanent-drop']) {
-    it.each([false, true])(`does not replay a group made terminal during reading (${event}, split=%s)`, async split => {
-      const run = await setup(split);
+    it.each([false, true])(`on-failure does not replay a group made terminal during reading (${event}, split=%s)`, async split => {
+      const run = await setup(split, undefined, 'on-failure');
       if (event === 'success') run.logger.emit('upload:success', { log: run.logs[0]!, source: 'live' });
       else run.logger.emit('upload:drop', { log: run.logs[0]!, source: 'live', reason: 'no-retry' });
       await finish(run);
@@ -57,6 +57,15 @@ describe('offline replay admission after asynchronous reads', () => {
       expect(run.upload.getQueueStatus()).toMatchObject({ length: 0, inFlight: 0, admitting: 0 });
     });
   }
+
+  it.each(['success', 'drop'])('default policy rechecks split progress during a blocked read (%s)', async event => {
+    const run = await setup(true);
+    if (event === 'success') run.logger.emit('upload:success', { log: run.logs[0]!, source: 'live' });
+    else run.logger.emit('upload:drop', { log: run.logs[0]!, source: 'live', reason: 'no-retry' });
+    await finish(run);
+    expect(run.onUpload.mock.calls.map(([log]) => log.logId)).toEqual(event === 'success' ? ['admission-2'] : []);
+    expect(run.offline.getStatus()).toMatchObject({ pending: 0, replaying: 0 });
+  });
 
   it('rechecks an earlier candidate when delivery occurs during a later group read', async () => {
     const run = await setup(false, 2);

@@ -338,7 +338,7 @@ describe('OfflinePersistencePlugin — 存储异常下的终止性', () => {
     expect(await backingStore!.get(log.logId)).toBeNull();
   });
 
-  it('分片写意图未提交时补传扫描不得把暂时残组当成损坏数据', async () => {
+  it.each(['on-failure', 'before-send'] as const)('%s 分片写意图未提交时补传扫描不得把暂时残组当成损坏数据', async strategy => {
     const realCreateStore = storeModule.createOfflineStore;
     let failFirstChunk = true;
     const createSpy = vi.spyOn(storeModule, 'createOfflineStore').mockImplementation(
@@ -346,6 +346,13 @@ describe('OfflinePersistencePlugin — 存储异常下的终止性', () => {
         const store = await realCreateStore(options);
         return {
           ...store,
+          putMany: async records => {
+            if (failFirstChunk) {
+              failFirstChunk = false;
+              throw new DOMException('temporary group write failure', 'UnknownError');
+            }
+            await store.putMany!(records);
+          },
           put: async (record) => {
             if (failFirstChunk && record.logId === 'transient-split-1') {
               failFirstChunk = false;
@@ -367,7 +374,7 @@ describe('OfflinePersistencePlugin — 存储异常下的终止性', () => {
       cache: { enabled: false },
       saveOnUnload: false,
     });
-    const offline = new OfflinePersistencePlugin({ storage: 'localstorage' });
+    const offline = new OfflinePersistencePlugin({ storage: 'localstorage', strategy });
     logger.on('upload:drop', ((payload: { reason?: string }) => {
       if (payload.reason === 'storage-rejected') rejected.push(payload.reason);
     }) as never);
@@ -387,7 +394,9 @@ describe('OfflinePersistencePlugin — 存储异常下的终止性', () => {
       logger.emit('upload:drop', { log, reason: 'max-retries', retryCount: 1 });
     }
     await settle(20);
-    expect(offline.getStatus()).toMatchObject({ pending: 1, buffered: 1 });
+    expect(failFirstChunk).toBe(false);
+    expect(offline.getStatus()).toMatchObject(strategy === 'on-failure'
+      ? { pending: 1, buffered: 1 } : { pending: 0, buffered: 2 });
 
     window.dispatchEvent(new Event('online'));
     await settle(20);

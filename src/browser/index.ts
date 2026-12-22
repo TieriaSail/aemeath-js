@@ -21,11 +21,14 @@ import {
   parseRetryAfter,
   classifyHttpUploadResponse,
   type UploadResult,
+  type UploadPluginOptions,
 } from '../plugins/UploadPlugin';
 import {
   OfflinePersistencePlugin,
   type OfflinePersistencePluginOptions,
 } from '../plugins/OfflinePersistencePlugin';
+import { disableLocalPersistence } from '../plugins/offline/LocalPersistence';
+import { usesBeforeSend } from '../plugins/offline/QueuePersistence';
 import { purgeBrowserOfflinePersistenceStorage as purgeOfflinePersistenceStorage } from '../plugins/offline/BrowserOfflinePersistencePurge';
 import { installPayloadCodec, readPayloadCodec } from '../plugins/installPayloadCodec';
 import type { PayloadCodecPluginOptions } from '../plugins/PayloadCodecPlugin';
@@ -41,25 +44,33 @@ import { forwardEarlyError } from '../utils/forwardEarlyError';
 
 // 全局单例
 let globalLogger: AemeathLogger | null = null;
+let currentCacheKey: string | undefined;
+let currentOfflineOptions: OfflinePersistencePluginOptions = {};
 const knownOfflinePersistenceOptions = new Map<string, OfflinePersistencePluginOptions>();
 
 function rememberOfflinePersistenceOptions(options: OfflinePersistencePluginOptions): void {
-  const key = [
+  const key = JSON.stringify([
     options.storage ?? 'auto',
     options.dbName ?? 'aemeath-offline',
     options.key ?? '__aemeath_offline__',
-  ].join('|');
-  knownOfflinePersistenceOptions.set(key, options);
+  ]);
+  knownOfflinePersistenceOptions.set(key, { ...options });
 }
 
-async function purgeKnownOfflinePersistence(
+function prepareOfflinePurge(
   platform: AemeathLogger['platform'],
-): Promise<void> {
-  const targets = knownOfflinePersistenceOptions.size > 0
-    ? [...knownOfflinePersistenceOptions.values()]
-    : [{}];
-  await Promise.all(targets.map((options) => purgeOfflinePersistenceStorage(platform, options)));
-  knownOfflinePersistenceOptions.clear();
+  options: OfflinePersistencePluginOptions,
+): () => Promise<void> {
+  // Include the current store even after a custom install. Snapshot before
+  // uninstall callbacks can create a new logger with different storage.
+  rememberOfflinePersistenceOptions(options);
+  const targets = [...knownOfflinePersistenceOptions];
+  return async () => {
+    await Promise.all(targets.map(async ([key, target]) => {
+      await purgeOfflinePersistenceStorage(platform, target);
+      if (knownOfflinePersistenceOptions.get(key) === target) knownOfflinePersistenceOptions.delete(key);
+    }));
+  };
 }
 
 const LOG_LEVEL_ORDER: Record<string, number> = {
@@ -76,7 +87,9 @@ export interface BrowserLoggerOptions {
 
   /** 上报函数 */
   upload?: (log: LogEntry) => UploadResult | void | Promise<UploadResult | void>;
-  /** 断网续传；配置 upload 时默认开启，可显式传 `false` 关闭 */
+  /** 队列应急缓存，默认保留 48 小时 */
+  cache?: UploadPluginOptions['cache'];
+  /** 配置 upload 时默认在发送前落盘，显式传 false 同时关闭应急缓存 */
   offlinePersistence?: boolean | OfflinePersistencePluginOptions;
   /** 是否启用错误捕获 @default true */
   errorCapture?: boolean;
@@ -106,7 +119,15 @@ export interface BrowserLoggerOptions {
  */
 function init(options: BrowserLoggerOptions = {}): AemeathLogger {
   if (globalLogger) {
-    return globalLogger;
+    const current = globalLogger;
+    if (options.offlinePersistence === false) {
+      disableLocalPersistence(
+        current,
+        options.cache?.key ?? currentCacheKey,
+        prepareOfflinePurge(current.platform, currentOfflineOptions),
+      );
+    }
+    return current;
   }
 
   const logger = new AemeathLogger({
@@ -165,6 +186,9 @@ function init(options: BrowserLoggerOptions = {}): AemeathLogger {
     logger.use(new PayloadSanitizePlugin(cleanOnly ? { maxBytes: false } : {}));
   }
 
+  const persistenceOptions = typeof options.offlinePersistence === 'object'
+    ? { ...options.offlinePersistence } : {};
+  const cacheKey = options.cache?.key;
   // 上报
   if (options.upload) {
     const uploadFn = options.upload;
@@ -209,24 +233,22 @@ function init(options: BrowserLoggerOptions = {}): AemeathLogger {
           // 只有 null/undefined 才是旧版 void 成功语义；畸形返回值不能伪装成送达。
           return result == null ? { success: true } : result as UploadResult;
         },
+        cache: options.cache,
         localPersistence: options.offlinePersistence !== false,
+        deferCacheReplay: usesBeforeSend(options.offlinePersistence),
       }),
     );
     if (options.offlinePersistence !== false) {
-      const persistenceOptions = typeof options.offlinePersistence === 'object'
-        ? options.offlinePersistence
-        : {};
+      logger.use(new OfflinePersistencePlugin(persistenceOptions));
       rememberOfflinePersistenceOptions(persistenceOptions);
-      logger.use(
-        new OfflinePersistencePlugin(persistenceOptions),
-      );
-    } else {
-      void purgeKnownOfflinePersistence(logger.platform).catch((error) => {
-        console.warn('[Aemeath] Failed to purge offline persistence:', error);
-      });
     }
   }
+  if (options.offlinePersistence === false) {
+    disableLocalPersistence(logger, cacheKey, prepareOfflinePurge(logger.platform, persistenceOptions));
+  }
 
+  currentCacheKey = cacheKey;
+  currentOfflineOptions = persistenceOptions;
   globalLogger = logger;
 
   try {
@@ -290,6 +312,8 @@ function destroy(): void {
   if (globalLogger) {
     globalLogger.destroy();
     globalLogger = null;
+    currentCacheKey = undefined;
+    currentOfflineOptions = {};
   }
 }
 

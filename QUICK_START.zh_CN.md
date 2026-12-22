@@ -160,7 +160,7 @@ logger.updateContext('userId', '67890');
 | **SafeGuardPlugin** | 防止 Logger 崩溃 | +3KB | 生产推荐 |
 | **PayloadSanitizePlugin** | Data URL / 超大日志处理（[文档](./docs/zh/10-payload-sanitize.md)） | +2KB | **默认启用** |
 | **PayloadCodecPlugin** | [整包压缩与解码](./docs/zh/14-payload-codec.md) | — | 可选，默认不安装 |
-| **OfflinePersistencePlugin** | 断网落盘、联网补传（[文档](./docs/zh/11-offline-persistence.md)） | +4KB | 可选 |
+| **OfflinePersistencePlugin** | 发送前尝试落盘，重启后补传（[文档](./docs/zh/11-offline-persistence.md)） | +4KB | 配置 `upload` 后默认开启 |
 
 ### 如何保留附件清洗并整条投递？
 
@@ -544,14 +544,14 @@ initAemeath({
       return { success: false, retryReason: 'network' };
     }
   },
-  offlinePersistence: true, // 断网 / 重启浏览器都不丢日志
+  offlinePersistence: true, // 2.15 默认 before-send，省略此项也会在发送前尝试落盘
   onDrop: (log, info) => console.warn('dropped', info.reason, log.logId),
 });
 // 全部默认插件 + 上报 + 断网续传
 // 体积：~17KB
 ```
 
-完整说明见 [断网续传](./docs/zh/11-offline-persistence.md)。
+**升级到 2.15** 后，在线日志也可能以明文写入本地，请先脱敏。未确认的离线副本默认保留 7 天，应急缓存默认保留 48 小时。若在首次写入前进程就被终止，仍可能丢失日志。禁止本地留存时设置 `offlinePersistence: false`。恢复旧配置的方法见[断网续传](./docs/zh/11-offline-persistence.md)。
 
 ---
 

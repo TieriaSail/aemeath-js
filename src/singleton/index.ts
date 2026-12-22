@@ -27,6 +27,8 @@ import {
   OfflinePersistencePlugin,
   type OfflinePersistencePluginOptions,
 } from '../plugins/OfflinePersistencePlugin';
+import { disableLocalPersistence } from '../plugins/offline/LocalPersistence';
+import { usesBeforeSend } from '../plugins/offline/QueuePersistence';
 import { purgeBrowserOfflinePersistenceStorage as purgeOfflinePersistenceStorage } from '../plugins/offline/BrowserOfflinePersistencePurge';
 import { DeduplicationPlugin, type DeduplicationOptions } from '../plugins/DeduplicationPlugin';
 import { readDeduplication } from '../plugins/deduplication/policy';
@@ -54,9 +56,11 @@ export type ErrorCaptureConfig =
  */
 let globalAemeath: AemeathLogger | null = null;
 /** 记住显式退出，避免稍后通过 setUpload / 增量 init 又把持久化装回来 */
-let offlinePersistenceConfig: boolean | OfflinePersistencePluginOptions | undefined;
+let offlinePersistenceEnabled = true;
 /** 关闭持久化时保留最近一次有效参数，后续传 true 可原配置恢复。 */
 let offlinePersistenceOptions: OfflinePersistencePluginOptions = {};
+// Retain an explicit cache policy until setUpload() or incremental init installs Upload.
+let uploadCacheOptions: AemeathInitOptions['cache'];
 
 /**
  * AemeathJs 初始化配置
@@ -237,7 +241,7 @@ export interface AemeathInitOptions<Limit extends number | false = number> {
     enabled?: boolean;
     /** 缓存 key @default '__logger_upload_queue__' */
     key?: string;
-    /** 有效期（毫秒），从写入缓存时刻算起 @default 3600000 */
+    /** 有效期（毫秒），从写入缓存时刻算起 @default 172800000 */
     ttl?: number;
   };
 
@@ -275,7 +279,7 @@ export interface AemeathInitOptions<Limit extends number | false = number> {
   /**
    * 断网续传（配置 upload 时默认开启）
    *
-   * 开启后，断网期间的日志会落盘（IndexedDB，不可用时降级到 localStorage），
+   * 默认 before-send，在线发送前和断网期间都尝试落盘（IndexedDB，不可用时降级到 localStorage），
    * 网络恢复后自动补传；补传只进上传队列，不会重放业务侧的日志监听。
    *
    * 这是**尽力而为**的持久化：配额打满会淘汰最旧的记录，
@@ -550,7 +554,10 @@ export function initAemeath(options: AemeathInitOptions<number | false> = {}): A
   const payloadCodec = canConfigureDelivery ? readPayloadCodec(options) : undefined;
   const deduplication = canConfigureDelivery ? readDeduplication(options) : undefined;
   const requestedOfflinePersistence = options.offlinePersistence;
+  // Keep proposed settings local until initialization succeeds.
+  const cache = canConfigureDelivery && options?.cache ? { ...options.cache } : uploadCacheOptions;
   if (globalAemeath) {
+    const current = globalAemeath;
     // 兼容场景：用户在 initAemeath 之前先调了 getAemeath()（兜底创建了实例）。
     // 整个 options 不会再被应用（避免重复 use 同名插件 / 改变已被使用的全局状态），
     // 但下面的「可挽救」选项会被增量应用：
@@ -560,6 +567,7 @@ export function initAemeath(options: AemeathInitOptions<number | false> = {}): A
     //     （这也让 EarlyErrorCapturePlugin 提示用户的指引「call initAemeath
     //     ({ upload }) afterwards」真正生效。）
     const honored: string[] = [];
+    if (canConfigureDelivery && options?.cache && !options.upload) honored.push('cache');
     if (deduplication && !globalAemeath.hasPlugin('deduplication')) {
       globalAemeath.use(new DeduplicationPlugin(deduplication));
       honored.push('deduplication');
@@ -588,17 +596,19 @@ export function initAemeath(options: AemeathInitOptions<number | false> = {}): A
       honored.push('payloadSanitize');
     }
     if (options.upload && !globalAemeath.hasPlugin('upload')) {
-      const localPersistence = requestedOfflinePersistence === false
-        ? false
-        : requestedOfflinePersistence !== undefined || offlinePersistenceConfig !== false;
+      const localPersistence = requestedOfflinePersistence === undefined
+        ? offlinePersistenceEnabled
+        : requestedOfflinePersistence !== false;
       globalAemeath.use(
         new UploadPlugin({
           onUpload: options.upload,
           deliveryScope: options.deliveryScope,
           getPriority: options.getPriority,
           queue: options.queue,
-          cache: { enabled: options.cache?.enabled !== false, ...options.cache },
+          cache,
           localPersistence,
+          deferCacheReplay: localPersistence && usesBeforeSend(typeof requestedOfflinePersistence === 'object'
+            ? requestedOfflinePersistence : offlinePersistenceOptions),
           onDrop: options.onDrop,
         }),
       );
@@ -607,18 +617,11 @@ export function initAemeath(options: AemeathInitOptions<number | false> = {}): A
     }
     // 持久化随 UploadPlugin 默认开启；显式 false 必须也能撤销已经装上的实例。
     if (requestedOfflinePersistence === false) {
-      offlinePersistenceConfig = false;
-      const upload = globalAemeath.getPluginInstance('upload') as UploadPlugin | undefined;
-      upload?.setCachePersistenceEnabled(false, true);
-      const offline = globalAemeath.getPluginInstance('offline-persistence') as
-        | OfflinePersistencePlugin
-        | undefined;
-      offline?.requestPurgeOnUninstall();
-      globalAemeath.uninstall('offline-persistence');
-      // 当前实例只知道本次实际使用的后端；再分别扫一遍 IDB/KV，清掉过去
-      // 降级会话遗留在另一后端的副本。资源级 purge 会与 uninstall 清理合并等待。
-      void purgeOfflinePersistenceStorage(globalAemeath.platform, offlinePersistenceOptions).catch(
-        (error) => console.warn('[Aemeath] Failed to purge offline persistence:', error),
+      offlinePersistenceEnabled = false;
+      // An uninstall listener can reset the singleton and configure a different store.
+      const target = offlinePersistenceOptions;
+      disableLocalPersistence(current, cache?.key, () =>
+        purgeOfflinePersistenceStorage(current.platform, target),
       );
       honored.push('offlinePersistence');
     } else {
@@ -633,15 +636,15 @@ export function initAemeath(options: AemeathInitOptions<number | false> = {}): A
         } else {
           // 先应用本次显式配置，再判断是否安装。否则之前的 false 会挡住
           // 同一次调用里的 true，必须再调一次 init 才能真正重新开启。
-          offlinePersistenceConfig = requestedOfflinePersistence;
+          offlinePersistenceEnabled = true;
           if (typeof requestedOfflinePersistence === 'object') {
-            offlinePersistenceOptions = requestedOfflinePersistence;
+            offlinePersistenceOptions = { ...requestedOfflinePersistence };
           }
           honored.push('offlinePersistence');
         }
       }
       if (
-        offlinePersistenceConfig !== false &&
+        offlinePersistenceEnabled &&
         globalAemeath.hasPlugin('upload') &&
         !globalAemeath.hasPlugin('offline-persistence')
       ) {
@@ -667,17 +670,13 @@ export function initAemeath(options: AemeathInitOptions<number | false> = {}): A
         );
       }
     }
-    return globalAemeath;
+    if (canConfigureDelivery && globalAemeath === current) uploadCacheOptions = cache;
+    return globalAemeath ?? current;
   }
 
-  if (requestedOfflinePersistence !== undefined) {
-    offlinePersistenceConfig = requestedOfflinePersistence;
-    if (typeof requestedOfflinePersistence === 'object') {
-      offlinePersistenceOptions = requestedOfflinePersistence;
-    }
-  }
+  const initialOfflineOptions = typeof requestedOfflinePersistence === 'object'
+    ? { ...requestedOfflinePersistence } : {};
 
-  // 构建全局上下文（只包含用户配置的内容）
   const context: Record<string, unknown> = {
     ...options.tags,
     ...options.context,
@@ -743,21 +742,18 @@ export function initAemeath(options: AemeathInitOptions<number | false> = {}): A
       deliveryScope: options.deliveryScope,
       getPriority: options.getPriority,
       queue: options.queue,
-      cache: { enabled: options.cache?.enabled !== false, ...options.cache },
-      localPersistence: offlinePersistenceConfig !== false,
+      cache,
+      localPersistence: requestedOfflinePersistence !== false,
+      deferCacheReplay: requestedOfflinePersistence !== false && usesBeforeSend(initialOfflineOptions),
       onDrop: options.onDrop,
     });
     logger.use(uploadPlugin);
 
     // 3b. 断网续传（默认开启，可显式关闭；必须在 UploadPlugin 之后安装）
-    if (offlinePersistenceConfig !== false) {
+    if (requestedOfflinePersistence !== false) {
       logger.use(
-        new OfflinePersistencePlugin(offlinePersistenceOptions),
+        new OfflinePersistencePlugin(initialOfflineOptions),
       );
-    } else {
-      void purgeOfflinePersistenceStorage(logger.platform).catch((error) => {
-        console.warn('[Aemeath] Failed to purge offline persistence:', error);
-      });
     }
   } else if (options.offlinePersistence && typeof console !== 'undefined' && console.warn) {
     console.warn(
@@ -816,6 +812,12 @@ export function initAemeath(options: AemeathInitOptions<number | false> = {}): A
 
   // install() consumes the HTML buffer synchronously. Publish the configured
   // logger first so hooks can reenter get/init and even reset it safely.
+  if (requestedOfflinePersistence === false) {
+    disableLocalPersistence(logger, cache?.key, () => purgeOfflinePersistenceStorage(logger.platform));
+  }
+  offlinePersistenceEnabled = requestedOfflinePersistence !== false;
+  offlinePersistenceOptions = initialOfflineOptions;
+  uploadCacheOptions = cache;
   globalAemeath = logger;
   // Empty and excluded batches must still stop early listeners and fallback.
   if (platform.earlyCapture.isInstalled()) {
@@ -939,12 +941,13 @@ export function setUpload(
   const upload = new UploadPlugin({
     onUpload: callback ?? (async () => ({ success: false, shouldRetry: true })),
     deliveryScope: options.deliveryScope,
-    localPersistence: offlinePersistenceConfig !== false,
-    cache: { enabled: true },
+    localPersistence: offlinePersistenceEnabled,
+    deferCacheReplay: offlinePersistenceEnabled && usesBeforeSend(offlinePersistenceOptions),
+    cache: uploadCacheOptions,
   });
   if (callback === null) upload.setOnUpload(null);
   globalAemeath.use(upload);
-  if (offlinePersistenceConfig !== false) {
+  if (offlinePersistenceEnabled) {
     globalAemeath.use(
       new OfflinePersistencePlugin(offlinePersistenceOptions),
     );
@@ -1038,7 +1041,8 @@ export function resetAemeath(): void {
     globalAemeath.destroy?.();
   }
   globalAemeath = null;
-  offlinePersistenceConfig = undefined;
+  offlinePersistenceEnabled = true;
+  uploadCacheOptions = undefined;
   offlinePersistenceOptions = {};
   // R15.2: 清理早期错误脚本注入的 window globals，让 reset 真正彻底。
   // 否则下次 initAemeath() 会受到 __LOGGER_INITIALIZED__ / __EARLY_ERRORS__ /

@@ -75,7 +75,7 @@ describe('2.4 → 2.5 升级：老缓存必须能恢复', () => {
   it('2.4 缓存里真正过期的条目仍然按 TTL 丢弃，并且能报出来', async () => {
     localStorage.setItem(
       CACHE_KEY,
-      JSON.stringify([legacyEntry('too-old', 7_200_000), legacyEntry('still-fresh', 1000)])
+      JSON.stringify([legacyEntry('too-old', 49 * 3600_000), legacyEntry('still-fresh', 2 * 3600_000)])
     );
 
     const uploaded: string[] = [];

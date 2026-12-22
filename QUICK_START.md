@@ -159,7 +159,7 @@ logger.updateContext('userId', '67890');
 | **SafeGuardPlugin** | Prevent logger crashes | +3KB | Recommended for production |
 | **PayloadSanitizePlugin** | Data URL / oversized payload handling ([docs](./docs/en/10-payload-sanitize.md)) | +2KB | **On by default** |
 | **PayloadCodecPlugin** | [Whole-report compression and decoding](./docs/en/14-payload-codec.md) | — | Optional, off by default |
-| **OfflinePersistencePlugin** | Persist offline, replay online ([docs](./docs/en/11-offline-persistence.md)) | +4KB | Optional |
+| **OfflinePersistencePlugin** | Attempt storage before transport and replay after restart ([docs](./docs/en/11-offline-persistence.md)) | +4KB | Default with `upload` |
 
 ### How can I keep attachment cleaning and send whole entries?
 
@@ -545,14 +545,14 @@ initAemeath({
       return { success: false, retryReason: 'network' };
     }
   },
-  offlinePersistence: true, // survive outages and browser restarts
+  offlinePersistence: true, // 2.15 defaults to before-send even if you omit this option
   onDrop: (log, info) => console.warn('dropped', info.reason, log.logId),
 });
 // All defaults + upload + offline persistence
 // Size: ~17KB
 ```
 
-See [Offline Persistence](./docs/en/11-offline-persistence.md) for the full story.
+**Upgrading to 2.15** enables local writes even while online. Redact sensitive fields before they reach plaintext storage. Unacknowledged records default to 7 days of retention and the emergency cache to 48 hours. Termination before the first write can still lose logs. Set `offlinePersistence: false` to disable local retention. See [Offline Persistence](./docs/en/11-offline-persistence.md) to restore previous settings.
 
 ---
 

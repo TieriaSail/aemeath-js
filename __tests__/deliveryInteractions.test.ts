@@ -111,7 +111,7 @@ describe('handoff between guard, redaction and per-call admission', () => {
 });
 
 describe('durable custom groups across repeated restarts', () => {
-  it('preserves both IDs after recovery without the policy, a cache save and another restart', async () => {
+  it.each(['attached', 'detached'])('preserves both IDs after recovery without the policy and a second restart (%s)', async mode => {
     const online = vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(false);
     const attach = async (logger: AemeathLogger) => {
       const store = new OfflinePersistencePlugin({ storage: 'localstorage', key });
@@ -133,8 +133,12 @@ describe('durable custom groups across repeated restarts', () => {
     await attach(b.logger);
     await vi.advanceTimersByTimeAsync(500);
     expect(b.upload.isPending(ids[1]!)).toBe(true);
+    expect(JSON.parse(localStorage.getItem(key + ':r:' + ids[0])!).sharedIds).toEqual(ids);
+    if (mode === 'detached') expect(b.logger.uninstall('offline-persistence')).toBe(true);
     b.logger.destroy();
-    expect(JSON.parse(localStorage.getItem(cache.key)!)[0].sharedIds).toEqual(ids);
+    const rows = JSON.parse(localStorage.getItem(cache.key) ?? '[]');
+    if (mode === 'detached') expect(rows[0].sharedIds).toEqual(ids);
+    else expect(rows).toEqual([]);
 
     const parts: PayloadChunk[] = [], delivered: string[] = [], groups: DeliveryGroup[] = [];
     const c = setup({ cache, onUpload: async log => {

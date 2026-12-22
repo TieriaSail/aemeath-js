@@ -105,10 +105,10 @@ interface UploadResult {
 
 ### 7. 本地缓存
 
-- 队列保存到 localStorage，页面刷新后自动恢复
-- 按写入时刻计算 TTL（默认 1 小时，可配置）
-- ⚠️ 缓存是**队列镜像**，只解决页面重载丢失，**不提供断网续传** ——
-  那是 [OfflinePersistencePlugin](./11-offline-persistence.md) 的职责
+- 从 2.15 起，标准入口配置 `upload` 后默认采用 `before-send`。在线请求也先尝试落盘。提交后由[离线插件](./11-offline-persistence.md)负责恢复，默认保留 7 天。
+- 应急缓存保存尚未交给离线存储的排队、停放、交接中和在途日志。若页面在写入完成前退出，SDK 可在下次启动时从有效快照中恢复。
+- `cache.ttl` 从快照写入时刻算起，默认 **48 小时**（`172800000` 毫秒）。达到期限即过期。要保留旧的 1 小时窗口，显式设置 `cache: { ttl: 3600000 }`。
+- `cache.enabled: false` 只关闭应急缓存。标准入口传 `offlinePersistence: false` 会同时关闭两种存储。单独安装 `UploadPlugin` 时只有队列缓存。
 
 ---
 
@@ -585,7 +585,7 @@ logger.use(
     cache: {
       enabled: true, // 启用缓存
       key: '__logger_queue__', // 缓存 key
-      ttl: 3600000, // 有效期，从写入缓存时刻算起
+      ttl: 172800000, // 有效期，从写入缓存时刻算起
     },
 
     // 日志被丢弃时的回调
@@ -615,7 +615,7 @@ logger.use(
 | `queue.suspectedOfflineThreshold` | `number`                                   | `3`                       | 连续多少次传输层失败判定为疑似离线（v2.5.0+） |
 | `cache.enabled`                   | `boolean`                                  | `true`                    | 是否启用缓存                                |
 | `cache.key`                       | `string`                                   | `__logger_upload_queue__` | 缓存 key                                    |
-| `cache.ttl`                       | `number`                                   | `3600000`                 | 缓存有效期，从写入时刻算起（v2.5.0+）       |
+| `cache.ttl`                       | `number`                                   | `172800000`                 | 缓存有效期，从写入时刻算起（v2.5.0+）       |
 | `saveOnUnload`                    | `boolean`                                  | `true`                    | 页面卸载时保存队列到缓存                    |
 
 ### 同一页面上有多个实例时，必须各配一个 `cache.key`

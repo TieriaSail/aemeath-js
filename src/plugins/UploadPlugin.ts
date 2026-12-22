@@ -19,6 +19,7 @@ import type {
 } from '../types';
 import { PluginPriority } from '../types';
 import type { PlatformAdapter } from '../platform/types';
+import { CACHE_CLAIMS, type CacheClaim, DEFAULT_CACHE_KEY, removeUploadCache } from './offline/LocalPersistence';
 import { isolateAttemptBody, sendPreparedPayload } from '../payload-codec/transport';
 import { generateId } from '../utils/generateId';
 import { POLICY, createPolicy, readDeduplication, resolvePolicy, type DeduplicationOptions, type Policy } from './deduplication/policy';
@@ -32,6 +33,10 @@ import {
   beginIgnoreNetworkCapture,
   endIgnoreNetworkCapture,
 } from '../utils/ignoreNetworkCapture';
+import {
+  queuePersistence, CAPTURE_OWNERSHIP, CLEARED_LOGS, PENDING_LOGS, REFRESH_CACHE, RESTORE_SPLIT, SPLIT_PROGRESS,
+  validateSplitProgress, type ConfirmedPart,
+} from './offline/QueuePersistence';
 import { getCrossTabDeliveryCapability } from './offline/CrossTabCapability';
 
 /**
@@ -78,6 +83,8 @@ interface QueuedLog extends DeduplicationItem {
   deliveryAttempt?: number;
   /** 仅在内存中标记该项来自本次 Upload cache hydrate。 */
   restoredFromCache?: boolean;
+  /** Shared by the remaining siblings and serialized once per cached group. */
+  confirmedParts?: readonly ConfirmedPart[];
 }
 
 interface PendingSplitAdmission {
@@ -476,7 +483,7 @@ export interface UploadPluginOptions {
     key?: string;
 
     /**
-     * 缓存有效期（毫秒，默认：3600000 即 1 小时）
+     * 缓存有效期（毫秒，默认：172800000 即 48 小时）
      *
      * 从**写入缓存的时刻**开始计算。超期的日志在恢复时会被丢弃，
      * 并触发 `onDrop(log, { reason: 'cache-expired' })`。
@@ -490,6 +497,8 @@ export interface UploadPluginOptions {
    * @internal
    */
   localPersistence?: boolean;
+  /** @internal Reserve startup replay for the immediately following storage plugin. */
+  deferCacheReplay?: boolean;
 
   /**
    * 日志被丢弃时的回调
@@ -521,8 +530,8 @@ export interface UploadPluginOptions {
   debug?: boolean;
 }
 
-/** 本地缓存默认有效期：1 小时 */
-const DEFAULT_CACHE_TTL = 60 * 60 * 1000;
+/** 本地缓存默认有效期：48 小时 */
+const DEFAULT_CACHE_TTL = 48 * 60 * 60 * 1000;
 
 /** 暂停后首次探测的间隔 */
 const PROBE_BASE_MS = 5000;
@@ -557,14 +566,6 @@ function isUploadTimeoutError(err: unknown): boolean {
 
 /** processQueue 自身崩溃后的最小重排间隔，防止热循环 */
 const CRASH_BACKOFF_MS = 30000;
-
-/**
- * 当前页面上已被占用的缓存 key
- *
- * 模块级共享。同一份 bundle 里 new 出来的多个实例都能看到彼此，
- * 从而发现"两个实例抢同一个 localStorage 条目"这种撞车。
- */
-const CLAIMED_CACHE_KEYS = new Set<string>();
 
 /**
  * 打上"这是日志系统内部错误"的标记
@@ -855,6 +856,10 @@ export class UploadPlugin implements AemeathPlugin {
   /** flush() 期间忽略退避与暂停 */
   private forceRun = false;
   private forceRunDepth = 0;
+  private readonly deferCacheReplay: boolean;
+  private exitSnapshot?: { ids: Set<string>; scheduled: boolean };
+  private committedAtDestroy?: WeakSet<QueuedLog>;
+  private readonly transferred = new WeakSet<QueuedLog>();
   private cacheSaveTimer: ReturnType<typeof setTimeout> | null = null;
   /** Upload cache → OfflineStore 的提交式所有权转移窗口。 */
   private recoveryCacheTransfer: QueuedLog[] | null = null;
@@ -869,7 +874,7 @@ export class UploadPlugin implements AemeathPlugin {
   private ignoreHolds = 0;
 
   /** 本实例实际认领到的缓存 key，卸载时要归还 */
-  private claimedCacheKey: string | null = null;
+  private cacheClaim: CacheClaim | null = null;
 
   /** 用户声明的 cache.enabled，撞车让位后据此复位 */
   private readonly cacheEnabledByConfig: boolean;
@@ -994,7 +999,7 @@ export class UploadPlugin implements AemeathPlugin {
         enabled:
           options.localPersistence !== false &&
           options.cache?.enabled !== false,
-        key: options.cache?.key || '__logger_upload_queue__',
+        key: options.cache?.key || DEFAULT_CACHE_KEY,
         ttl: clamp(options.cache?.ttl, DEFAULT_CACHE_TTL, 0),
       },
       saveOnUnload: options.saveOnUnload !== false,
@@ -1004,6 +1009,7 @@ export class UploadPlugin implements AemeathPlugin {
     };
     this.cacheEnabledByConfig = options.cache?.enabled !== false;
     this.localPersistenceAllowed = options.localPersistence !== false;
+    this.deferCacheReplay = options.deferCacheReplay === true;
   }
 
   /**
@@ -1144,13 +1150,14 @@ export class UploadPlugin implements AemeathPlugin {
       return;
     }
     if (!shouldEnable) {
+      this.exitSnapshot = undefined;
       if (this.cacheSaveTimer) {
         clearTimeout(this.cacheSaveTimer);
         this.cacheSaveTimer = null;
       }
       if (purge) this.removeCacheEntry();
       this.config.cache.enabled = false;
-      this.releaseCacheKey();
+      if (this.cacheClaim) this.cacheClaim.active = false;
       return;
     }
 
@@ -1161,12 +1168,7 @@ export class UploadPlugin implements AemeathPlugin {
 
   private removeCacheEntry(): void {
     try {
-      const storage = this.platform?.storage;
-      if (!storage) return;
-      storage.removeItem(this.config.cache.key);
-      if (storage.getItem(this.config.cache.key) !== null) {
-        throw new Error('upload cache remove did not stick');
-      }
+      if (this.platform) removeUploadCache(this.platform, this.config.cache.key, this.cacheClaim);
     } catch (err) {
       this.warn('Failed to remove cache:', err);
     }
@@ -1207,15 +1209,15 @@ export class UploadPlugin implements AemeathPlugin {
     // 撞车方早已走人，缓存也再不会打开 —— 又一个不报错的哑巴。
     this.config.cache.enabled =
       this.cacheEnabledByConfig && this.localPersistenceAllowed;
-    if (!this.config.cache.enabled) return;
-
     const key = this.config.cache.key;
-    if (!CLAIMED_CACHE_KEYS.has(key)) {
-      CLAIMED_CACHE_KEYS.add(key);
-      this.claimedCacheKey = key;
+    if (!CACHE_CLAIMS.get(key)?.active) {
+      this.cacheClaim = { active: this.config.cache.enabled };
+      CACHE_CLAIMS.set(key, this.cacheClaim);
       return;
     }
 
+    this.cacheClaim = null;
+    if (!this.config.cache.enabled) return;
     this.config.cache.enabled = false;
     console.warn(
       `[Aemeath] Two UploadPlugin instances on this page share the cache key "${key}". ` +
@@ -1226,9 +1228,9 @@ export class UploadPlugin implements AemeathPlugin {
   }
 
   private releaseCacheKey(): void {
-    if (this.claimedCacheKey === null) return;
-    CLAIMED_CACHE_KEYS.delete(this.claimedCacheKey);
-    this.claimedCacheKey = null;
+    const key = this.config.cache.key;
+    if (CACHE_CLAIMS.get(key) === this.cacheClaim) CACHE_CLAIMS.delete(key);
+    this.cacheClaim = null;
   }
 
   install(logger: AemeathInterface): void {
@@ -1238,6 +1240,8 @@ export class UploadPlugin implements AemeathPlugin {
     // 全都在入口早退 —— 一个不报错的哑巴。HMR 和框架的 teardown/remount
     // 正好会走这条路。
     this.lifecycleEpoch++;
+    this.committedAtDestroy = undefined;
+    this.exitSnapshot = undefined;
     // Explicit flush ownership belongs to one installation, like processQueue.
     this.forceRunDepth = 0;
     this.forceRun = false;
@@ -1270,13 +1274,9 @@ export class UploadPlugin implements AemeathPlugin {
     this.logger = logger;
     this.emitTarget = logger;
 
-    if (
-      !this.config.cache.enabled &&
-      !CLAIMED_CACHE_KEYS.has(this.config.cache.key)
-    ) {
-      this.removeCacheEntry();
-    }
+    const clearOnInstall = !this.config.cache.enabled;
     this.claimCacheKey();
+    if (clearOnInstall) this.removeCacheEntry();
 
     if (this.config.cache.enabled) {
       try {
@@ -1309,8 +1309,8 @@ export class UploadPlugin implements AemeathPlugin {
 
     this.registerOnlineListener();
     // remount 后队列里可能还扣着暂停期攒下的日志：立刻开一轮
-    // 未显式预装多标签插件时严格保持 2.5.2 的同步启动时序。
-    if (this.isCrossTabRecoveryOptedIn()) {
+    // 发送前持久化和多标签协调需要等插件就绪，其他路径仍同步启动。
+    if (this.deferCacheReplay || queuePersistence(this.logger)?.beforeSend || this.isCrossTabRecoveryOptedIn()) {
       if (!this.deduplicationTimer) void this.processQueue();
     } else {
       void this.processQueue();
@@ -1326,7 +1326,7 @@ export class UploadPlugin implements AemeathPlugin {
     // 不覆盖的话下次打开又原样恢复、又发一遍。
     if (this.config.cache.enabled) {
       // uninstall is synchronous; flush() is async and cannot reliably complete.
-      this.saveToCache({ includeInFlight: true });
+      this.saveToCache();
     }
 
     // 存盘之后才归还，否则接任实例可能在本实例落盘前就认领到同一个 key
@@ -1683,6 +1683,23 @@ export class UploadPlugin implements AemeathPlugin {
     this.scheduleProcessQueue(true);
   }
 
+  /** @internal The store verified the full group, including acknowledged coordinates. */
+  [RESTORE_SPLIT](
+    items: readonly { log: LogEntry; priority: number }[],
+    confirmedParts: readonly ConfirmedPart[],
+  ): boolean {
+    const splitId = items[0] && getSdkSplitId(items[0].log);
+    if (this.destroyed || splitId === undefined || this.hasActiveSplitOwner(splitId) ||
+        items.some(item => this.isPending(item.log.logId))) return false;
+    const group = items.map(({ log, priority }) => ({
+      log, priority, retryCount: 0, timestamp: Date.now(), source: 'offline-replay', confirmedParts,
+    }));
+    if (!this.makeRoomForCapacityUnit(group, 'split:' + splitId, () =>
+      this.commitQueueItems(group, { announce: true }))) return false;
+    this.scheduleProcessQueue(true);
+    return true;
+  }
+
   /** 暂停 cache 恢复项并提交式转交给 OfflinePersistence。 */
   public beginRecoveryCacheTransfer(): readonly RecoveryCacheItem[] {
     const snapshot = (items: readonly QueuedLog[]): RecoveryCacheItem[] =>
@@ -1722,9 +1739,12 @@ export class UploadPlugin implements AemeathPlugin {
   /** OfflineStore 已持久提交全部恢复项后，才删除旧 cache。 */
   public confirmRecoveryCacheTransfer(): void {
     if (!this.recoveryCacheTransfer) return;
+    // Never remove the entire key: fresh arrivals may share this snapshot.
+    for (const item of this.recoveryCacheTransfer) {
+      if (this.inFlight.get(item.log.logId) === item) this.transferred.add(item);
+    }
     this.recoveryCacheTransfer = null;
-    this.removeCacheEntry();
-    this.scheduleCacheSave();
+    this.saveToCache();
   }
 
   /** 持久导入确定失败时，把所有权与发送职责还给 Upload。 */
@@ -2001,6 +2021,17 @@ export class UploadPlugin implements AemeathPlugin {
       Array.from(this.parked.values()).some(owns) ||
       Array.from(this.inFlight.values()).some(owns)
     );
+  }
+
+  /** @internal Upload can outlive Offline during reset. Cleared owners remain
+   * memory-only, without preventing future entries that reuse an ID. */
+  readonly [CLEARED_LOGS] = new WeakSet<LogEntry>();
+
+  /** @internal Capture only current owners when the offline store is explicitly cleared. */
+  [PENDING_LOGS](): LogEntry[] {
+    const logs = Array.from(this.pendingOwners(), item => item.log);
+    for (const item of this.recoveryCacheTransfer ?? []) logs.push(item.log);
+    return logs;
   }
 
   private *pendingOwners(): Iterable<QueuedLog> {
@@ -2832,7 +2863,7 @@ export class UploadPlugin implements AemeathPlugin {
     // 仍留在缓存里，下次打开页面又被恢复、又被发一遍。
     //
     // 合并写入：队列溢出时丢弃是连着发生的，每次都全量序列化会退化成 O(n²)。
-    this.scheduleCacheSave();
+    this.refreshTerminalCache(item);
   }
 
   /**
@@ -3167,6 +3198,31 @@ export class UploadPlugin implements AemeathPlugin {
     this.scheduleParkWake();
   }
 
+  /** Network backpressure must not keep newly admitted records in RAM only.
+   * Use the same deduplication plan as dispatch without changing the live queue. */
+  private stageWaitingRecords(): void {
+    const persistence = queuePersistence(this.logger);
+    if (!persistence?.beforeSend || this.isCrossTabRecoveryOptedIn()) return;
+    const groups = new Map<string, QueuedLog[]>();
+    const { kept } = planDeduplication(this.queue);
+    for (const item of kept) {
+      if (item.deliveryReceipt || item.source === 'offline-replay') continue;
+      const split = getSdkSplitId(item.log);
+      if (split === undefined) {
+        if (!persistence.owns(item)) void persistence.prepare([item]).catch(error => this.warn('Storage failed:', error));
+      } else {
+        const group = groups.get(split) ?? [];
+        group.push(item);
+        groups.set(split, group);
+      }
+    }
+    for (const group of groups.values()) {
+      if (!group.every(item => persistence.owns(item))) {
+        void persistence.prepare(group).catch(error => this.warn('Storage failed:', error));
+      }
+    }
+  }
+
   /**
    * 处理队列（按 concurrency 分批并发上传）
    *
@@ -3187,6 +3243,10 @@ export class UploadPlugin implements AemeathPlugin {
       }
     }
     if (this.isProcessing || this.queue.length === 0) {
+      if (this.queue.length > 0) {
+        try { this.stageWaitingRecords(); }
+        catch (error) { this.warn('Failed to prepare waiting records:', error); }
+      }
       return;
     }
 
@@ -3211,10 +3271,12 @@ export class UploadPlugin implements AemeathPlugin {
     // 循环**内部**重新入队的 —— 少了这道闸，一次 flush() 就会贴着 CPU 把每条
     // 日志的 maxRetries 一次烧光（实测 1.2 秒内 12 次请求、三条日志全部丢弃）。
     const attemptedInThisRun = new Set<string>();
+    const prepared = new Set<QueuedLog>();
 
     try {
       // 🎯 处理前先对队列进行去重，保留信息最完整的日志
       this.deduplicateQueue();
+      if (this.queue.length > 1) this.stageWaitingRecords();
 
       // 按批次处理队列；每批请求数由 concurrency 控制。
       while (this.queue.length > 0) {
@@ -3252,8 +3314,34 @@ export class UploadPlugin implements AemeathPlugin {
                 break;
               }
             }
+            const persistence = queuePersistence(this.logger);
             const item = this.takeNextDueItem(attemptedInThisRun, batchSplitIds);
             if (!item) break;
+            if (persistence?.beforeSend && !item.deliveryReceipt &&
+                (item.source !== 'offline-replay' || item.restoredFromCache) && !prepared.has(item)) {
+              // Keep the actual queue owners visible to exit snapshots, capacity
+              // checks and replay while the transaction is pending. Re-select
+              // after every await: callbacks may pause, evict or replace us.
+              const split = getSdkSplitId(item.log);
+              const group = split === undefined ? [item] :
+                this.queue.filter(other => getSdkSplitId(other.log) === split && !other.deliveryReceipt);
+              await persistence.prepare(group);
+              if (this.destroyed || this.lifecycleEpoch !== epoch) break;
+              if (queuePersistence(this.logger) !== persistence) continue;
+              if ((persistence.coordinated() || group.every(member => member.restoredFromCache)) &&
+                  group.every(member => persistence.owns(member))) {
+                // The store owns startup replay (including any acknowledged
+                // coordinates) and all sends requiring a cross-tab lease.
+                const released = new Set(group);
+                this.queue = this.queue.filter(member => !released.has(member));
+                this.scheduleCacheSave();
+                persistence.wake();
+              } else {
+                for (const member of group) prepared.add(member);
+              }
+              continue;
+            }
+            this.queue.splice(this.queue.indexOf(item), 1);
             attemptedInThisRun.add(item.log.logId);
             const splitId = getSdkSplitId(item.log);
             if (splitId !== undefined) {
@@ -3314,7 +3402,7 @@ export class UploadPlugin implements AemeathPlugin {
   }
 
   /**
-   * 取出下一条到期可尝试的日志
+   * 选择下一条到期可尝试的日志，持久化完成前仍留在队列中
    *
    * 队列已按优先级排序，这里在此基础上跳过还在退避期内的条目。
    */
@@ -3339,7 +3427,7 @@ export class UploadPlugin implements AemeathPlugin {
       );
     });
     if (index === -1) return undefined;
-    return this.queue.splice(index, 1)[0];
+    return this.queue[index];
   }
 
   /**
@@ -3726,8 +3814,34 @@ export class UploadPlugin implements AemeathPlugin {
     else this.completeReachableProbe();
   }
 
+  /** @internal Retry writes must use the progress of the current live owner. */
+  [SPLIT_PROGRESS](log: LogEntry): readonly ConfirmedPart[] | undefined {
+    for (const item of this.pendingOwners()) {
+      if (item.log.logId === log.logId && item.log.timestamp === log.timestamp &&
+          getSdkSplitId(item.log) === getSdkSplitId(log)) return item.confirmedParts;
+    }
+    return undefined;
+  }
+
+  private rememberConfirmedPart(item: QueuedLog): void {
+    if (item.deliveryReceipt) return;
+    const splitId = getSdkSplitId(item.log);
+    if (splitId === undefined) return;
+    const progress = [...(item.confirmedParts ?? []), {
+      splitId,
+      logId: item.log.logId,
+      capturedAt: item.log.timestamp,
+      splitIndex: Number(item.log.tags?.splitIndex),
+      splitTotal: Number(item.log.tags?.splitTotal),
+    }];
+    for (const sibling of this.pendingOwners()) {
+      if (getSdkSplitId(sibling.log) === splitId) sibling.confirmedParts = progress;
+    }
+  }
+
   /** 上传成功后的收尾：清零失败计数、退出暂停、刷新缓存 */
   private onUploadSucceeded(item: QueuedLog): void {
+    this.rememberConfirmedPart(item);
     const host = this.logger ?? this.emitTarget;
     const wasDegraded =
       this.halfOpen || this.paused || this.consecutiveFailures > 0;
@@ -3750,10 +3864,7 @@ export class UploadPlugin implements AemeathPlugin {
       source: item.source,
     }, host);
 
-    // 上传成功，更新缓存
-    if (this.config.cache.enabled && !this.destroyed) {
-      this.scheduleCacheSave();
-    }
+    this.refreshTerminalCache(item);
     if (this.destroyed && this.inFlight.size === 0) {
       this.emitTarget = null;
     }
@@ -3905,31 +4016,46 @@ export class UploadPlugin implements AemeathPlugin {
     }
   }
 
-  /**
-   * 页面卸载前保存队列到缓存
-   *
-   * 这是真正可靠的"不丢失"机制：
-   * 1. 页面卸载时保存到 localStorage
-   * 2. 下次页面加载时从缓存恢复
-   * 3. 重新尝试上传，得到成功响应后才从队列移除
-   *
-   * 注意：不使用 sendBeacon，因为它无法确认后端是否收到
-   */
   private handleBeforeUnload(): void {
-    const pending = this.queue.length + this.parked.size + this.inFlight.size;
-    if (pending === 0) return;
-
-    // 保存到 localStorage，下次启动时恢复并重试
-    if (this.config.cache.enabled) {
-      this.log(`Page unloading, saving ${pending} pending logs to cache`);
-      // 飞行中的那条也要带上：页面即将消失，它的响应永远等不到了
-      this.saveToCache({ includeInFlight: true });
-    }
+    if (!this.config.cache.enabled || this.destroyed) return;
+    // Even an empty queue can have a pending terminal update.
+    if (!this.exitSnapshot?.scheduled && this.cacheSaveTimer === null && !this.queue.length && !this.parked.size &&
+        !this.inFlight.size && !this.recoveryCacheTransfer) return;
+    this.saveToCache('exit');
   }
 
-  /**
-   * 保存到本地缓存
-   */
+  private refreshTerminalCache(item: QueuedLog): void {
+    const snapshot = this.exitSnapshot;
+    if (!snapshot?.ids.delete(item.log.logId)) return this.scheduleCacheSave();
+    // A queued item may enter transport after pagehide. Coalesce terminal
+    // updates before the host can freeze timers, including bulk queue drops.
+    if (snapshot.scheduled) return;
+    snapshot.scheduled = true;
+    void Promise.resolve().then(() => {
+      if (this.exitSnapshot !== snapshot) return;
+      snapshot.scheduled = false;
+      this.saveToCache();
+    });
+  }
+
+  /** @internal Only a complete, current durable copy can replace the exit snapshot. */
+  [CAPTURE_OWNERSHIP](): void {
+    if (this.destroyed || !this.config.cache.enabled) return;
+    const persistence = queuePersistence(this.logger);
+    if (!persistence?.beforeSend) return;
+    const committed = new WeakSet<QueuedLog>();
+    for (const item of this.pendingOwners()) {
+      if (persistence.owns(item)) committed.add(item);
+    }
+    this.committedAtDestroy = committed;
+  }
+
+  /** @internal Explicit clear must observe failure. Routine refreshes stay best effort. */
+  [REFRESH_CACHE](clearing = false): void {
+    if (clearing) this.saveToCache('clear');
+    else this.scheduleCacheSave();
+  }
+
   /**
    * 合并多次缓存写入
    *
@@ -3945,55 +4071,69 @@ export class UploadPlugin implements AemeathPlugin {
     }, 0);
   }
 
-  private saveToCache(opts: { includeInFlight?: boolean } = {}): void {
-    if (!this.config.cache.enabled) return;
+  private saveToCache(mode: 'refresh' | 'exit' | 'clear' = 'refresh'): void {
+    const clearing = mode === 'clear';
+    if (!this.config.cache.enabled && !clearing) return;
     // 缓存 key 是确定性的，因此是**跨实例共享**的。已卸载的实例若在飞行请求
     // 落地时回写，会把接任实例刚存的队列整个覆盖掉（实测两条在途日志被一条
     // 陈旧日志抹平）。
     if (this.destroyed) return;
 
     try {
+      if (!this.config.cache.enabled) {
+        // Retry a failed install-time removal without enabling snapshots.
+        removeUploadCache(this.platform, this.config.cache.key, this.cacheClaim);
+        return;
+      }
       // 只保存必要信息，避免缓存过大
       const cachedAt = Date.now();
-      // 卸载时把飞行中的那条也一并存下。它已经不在队列里，请求结果又永远等不到了，
-      // 不存就是彻底丢失。代价是可能重复上报一次 —— 而 logId 稳定，服务端可以去重。
-      // 相比之下"静默丢失"没有任何补救手段。
-      // 带持久回执的恢复项以 OfflineStore 为唯一权威，不能再写入第二份 cache。
-      // 所有权转移未提交时，旧 cache 是转移项唯一崩溃恢复点：把转移中的条目
-      // 一并写入（而不是整体禁写），转移窗口内新入队的日志才不会失去恢复点。
-      // 转移快照放最前：飞行失败重回队列的同 logId 项以活跃状态覆盖旧快照。
-      const resident = Array.from(
-        new Map(
-          [
-            ...(this.recoveryCacheTransfer ?? []),
-            ...this.queue,
-            ...this.parked.values(),
-          ]
-            .filter((item) => !item.deliveryReceipt)
-            .map((item) => [item.log.logId, item] as const),
-        ).values(),
-      );
-      const items = opts.includeInFlight
-        ? Array.from(
-            new Map(
-              [
-                ...resident,
-                ...Array.from(this.inFlight.values()).filter(
-                  (item) => !item.deliveryReceipt,
-                ),
-              ].map((item) => [item.log.logId, item]),
-            ).values(),
-          )
-        : resident;
+      // A timer, page exit and uninstall must agree on every outstanding ID.
+      // A live retry supersedes an older copy held during storage transfer.
+      const persistence = queuePersistence(this.logger);
+      const pending = new Map<string, QueuedLog>();
+      for (const item of this.recoveryCacheTransfer ?? []) {
+        if (!this[CLEARED_LOGS].has(item.log)) pending.set(item.log.logId, item);
+      }
+      const committedParts: QueuedLog[] = [];
+      const incomplete = new Set<string>();
+      for (const item of this.pendingOwners()) {
+        if (item.deliveryReceipt || this.transferred.has(item) || this[CLEARED_LOGS].has(item.log)) continue;
+        const split = getSdkSplitId(item.log);
+        if (persistence?.owns(item) || (!persistence && this.committedAtDestroy?.has(item))) {
+          if (split !== undefined) committedParts.push(item);
+          continue;
+        }
+        if (split !== undefined) incomplete.add(split);
+        pending.set(item.log.logId, item);
+      }
+      // Both readers reject incomplete groups. Keep all coordinates together
+      // until the store has committed every member and its retry state.
+      for (const item of committedParts) {
+        if (incomplete.has(getSdkSplitId(item.log)!)) pending.set(item.log.logId, item);
+      }
+      if (mode === 'exit') this.exitSnapshot = { ids: new Set(pending.keys()), scheduled: false };
+      if (clearing && pending.size === 0) {
+        // Deletion can still work when quota prevents replacing the snapshot.
+        removeUploadCache(this.platform, this.config.cache.key, this.cacheClaim);
+        return;
+      }
+      const items = [...pending.values()];
+      const writtenProgress = new Set<readonly ConfirmedPart[]>();
+      const takeProgress = (progress?: readonly ConfirmedPart[]) => {
+        if (!progress?.length || writtenProgress.has(progress)) return undefined;
+        writtenProgress.add(progress);
+        return progress;
+      };
       const cacheData = items.map((item) => ({
         log: item.log,
         priority: item.priority,
         retryCount: item.retryCount,
         timestamp: item.timestamp,
         // TTL 基准是"写入缓存的时刻"而不是"日志入队的时刻"：
-        // 后者会让一条断网 59 分钟才存盘的日志下次打开只剩 1 分钟有效期
+        // 避免离线排队的时间提前消耗应急缓存的有效期。
         cachedAt,
         ...cacheIdentity(item),
+        confirmedParts: takeProgress(item.confirmedParts),
         sharedIds: this.ledger?.snapshot(item.log),
         parkCount: item.parkCount,
         parkedUntil: item.parkedUntil,
@@ -4004,13 +4144,36 @@ export class UploadPlugin implements AemeathPlugin {
       }));
 
       const serialized = JSON.stringify(cacheData);
-      this.platform.storage.setItem(this.config.cache.key, serialized);
-      if (this.platform.storage.getItem(this.config.cache.key) !== serialized) {
-        throw new Error('upload cache write did not stick');
+      const storage = this.platform.storage;
+      const key = this.config.cache.key;
+      const previous = storage.getItem(key);
+      if (storage.consumeLastError?.() !== undefined) throw new Error('cache read failed');
+      if (previous === serialized || this.destroyed || !this.config.cache.enabled) return;
+      try {
+        storage.setItem(key, serialized);
+        if (storage.consumeLastError?.() !== undefined) throw new Error('cache write failed');
+        const saved = storage.getItem(key);
+        if (storage.consumeLastError?.() !== undefined || saved !== serialized) {
+          throw new Error('cache verification failed');
+        }
+      } catch (error) {
+        // Never roll back over a newer writer or a successful write after a transient read error.
+        if (previous !== null && !this.destroyed && this.config.cache.enabled) {
+          const current = storage.getItem(key);
+          if (storage.consumeLastError?.() === undefined && current !== previous && current !== serialized) {
+            let valid = false;
+            try { valid = current !== null && Array.isArray(JSON.parse(current)); }
+            catch { /* The storage adapter returned a truncated snapshot. */ }
+            if (!valid && Array.isArray(JSON.parse(previous))) storage.setItem(key, previous);
+          }
+        }
+        throw error;
       }
     } catch (error) {
-      // 忽略缓存失败（可能是 quota 超限）
       this.warn('Failed to save to cache:', error);
+      try { this.logger?.emit('delivery:persistence-unavailable', { reason: 'upload-cache-write-failed' }); }
+      catch { /* diagnostics must not interrupt host teardown */ }
+      if (clearing) throw error;
     }
   }
 
@@ -4022,6 +4185,7 @@ export class UploadPlugin implements AemeathPlugin {
 
     try {
       const data = this.platform.storage.getItem(this.config.cache.key);
+      if (this.platform.storage.consumeLastError?.() !== undefined) throw new Error('cache read failed');
       if (data) {
         const parsed = JSON.parse(data, (key, value) => {
           if (
@@ -4111,6 +4275,7 @@ export class UploadPlugin implements AemeathPlugin {
           this.normalizeQueuedItem(item);
           // 只在内存中标记 cache 来源，对外 source 保持 2.5.2 语义。
           item.restoredFromCache = true;
+          if (getSdkSplitId(item.log) === undefined) delete item.confirmedParts;
           restoreIdentity(item);
           item.parkCount = Number.isFinite(item.parkCount)
             ? Math.max(0, Math.floor(item.parkCount!))
@@ -4158,34 +4323,14 @@ export class UploadPlugin implements AemeathPlugin {
 
         for (const [key, group] of groups) {
           if (key.startsWith('split:')) {
-            const expectedTotal = Number(group[0]?.log.tags?.splitTotal);
-            const indices = new Set(
-              group.map((item) => Number(item.log.tags?.splitIndex)),
-            );
-            const logIds = new Set(group.map((item) => item.log.logId));
-            const complete =
-              Number.isSafeInteger(expectedTotal) &&
-              expectedTotal > 0 &&
-              group.length === expectedTotal &&
-              indices.size === expectedTotal &&
-              logIds.size === expectedTotal &&
-              group.every((item) => {
-                const index = Number(item.log.tags?.splitIndex);
-                return (
-                  Number(item.log.tags?.splitTotal) === expectedTotal &&
-                  Number.isSafeInteger(index) &&
-                  index >= 1 &&
-                  index <= expectedTotal
-                );
-              });
-            if (!complete || group.length > this.config.queue.maxSize) {
+            const progress = validateSplitProgress(group, key.slice(6), this.config.queue.maxSize);
+            if (!progress) {
               this.warn(
                 `Ignoring incomplete or invalid cached split group "${key.slice(6)}"`,
               );
               continue;
             }
-          }
-          if (key.startsWith('split:')) {
+            if (progress.length) for (const item of group) item.confirmedParts = progress;
             const sid = key.slice(6);
             // 实时 queue/parked/inFlight/admission 比缓存镜像权威。即使 logId 看似相同，
             // 也不把缓存残片“补进”实时生命周期，否则成功过的分片可能被复活。
@@ -4245,16 +4390,15 @@ export class UploadPlugin implements AemeathPlugin {
 
         // 恢复后立即触发上传
         if (this.queue.length > 0) {
-          // 多标签插件必须先于 Upload 安装；只有这个显式 opt-in 才留出接管 cache
-          // 的任务窗口。默认路径与 2.5.2 一样在 restoreFromCache 内立即开传。
-          if (this.isCrossTabRecoveryOptedIn()) this.scheduleProcessQueue(true);
+          // Only explicit coordination or pre-send storage defers legacy synchronous replay.
+          if (this.deferCacheReplay || queuePersistence(this.logger)?.beforeSend || this.isCrossTabRecoveryOptedIn()) this.scheduleProcessQueue(true);
           else void this.processQueue();
         }
         this.scheduleParkWake();
         this.scheduleCacheSave();
       }
     } catch (error) {
-      this.removeCacheEntry();
+      if (error instanceof SyntaxError) this.removeCacheEntry();
       this.warn('Failed to restore from cache:', error);
     }
   }

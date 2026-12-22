@@ -123,6 +123,9 @@ logger.updateContext('userId', '67890');
 When identical submissions need just one acknowledgment, consider [`custom` and per-call receipts](./docs/en/13-deduplication.md#sharing-one-pending-upload).
 Install [SubmissionPlugin](./docs/en/15-submission.md) to observe filtering, admission, persistence and delivery per call. For shared group totals alone, use `delivery:group`.
 
+**Upgrading to 2.15** Existing applications with `upload` now default to `before-send`. The SDK attempts to store online logs locally before sending them. Unacknowledged records have a default retention of 7 days. The emergency cache covers the gap before commit for up to 48 hours from each write. Allow for extra latency, redact sensitive data and deduplicate by `logId` on the server.
+To keep the old defaults, pass both `offlinePersistence: { strategy: 'on-failure' }` and `cache: { ttl: 3600000 }` at first initialization. Use `offlinePersistence: false` to disable local retention. See [upgrade guidance, storage budgets and fallback](./docs/en/11-offline-persistence.md).
+
 > 💡 **Need more capabilities?** You can still `.use()` additional plugins on the singleton at any time. Duplicate `.use()` calls are safely ignored — if a plugin is already installed, it won't be added again.
 
 ### Browser (No Build Tools)
@@ -166,7 +169,7 @@ All plugins are optional. Only import what you need — unused plugins are tree-
 | `PayloadSanitizePlugin` | 🧼 **On by default**. Cleans attachments and splits large entries. [Disable only the size limit](./docs/en/10-payload-sanitize.md) | ~2KB |
 | `PayloadCodecPlugin` | Optional, off by default. Enable [whole-report compression](./docs/en/14-payload-codec.md) after receiver support | — |
 | `CrashDetectionPlugin` | Explicit browser worker recovery of suspected previous-page termination ([docs](./docs/en/12-crash-detection.md)); optional subpath only | Separate worker |
-| `OfflinePersistencePlugin` | 📴 Persist logs offline (IndexedDB), replay when back online ([docs](./docs/en/11-offline-persistence.md)) | ~4KB |
+| `OfflinePersistencePlugin` | 📴 Attempt storage before sending and replay after restart or reconnect ([docs](./docs/en/11-offline-persistence.md)) | ~4KB |
 
 > Need to control plugin execution order? See [Plugin Ordering](./docs/en/8-plugin-ordering.md) (priority field).
 
@@ -430,7 +433,7 @@ logger.use(new MyPlugin());
 | **[Plugin Ordering](./docs/en/8-plugin-ordering.md)** | 🧩 Control plugin execution order via `priority` |
 | **[`beforeSend` Hook](./docs/en/9-before-send.md)** | 🛡️ End-of-pipeline interceptor for redaction / filtering |
 | **[Payload Sanitize](./docs/en/10-payload-sanitize.md)** | 🧼 Data URL / Blob placeholders, oversized payload split |
-| **[Offline Persistence](./docs/en/11-offline-persistence.md)** | 📴 Persist logs offline, replay when back online |
+| **[Offline Persistence](./docs/en/11-offline-persistence.md)** | 📴 Store before sending and replay after restart or reconnect |
 | **[Deduplication](./docs/en/13-deduplication.md)** | Choose, install and verify a policy for same-title samples |
 | **[Whole-report compression](./docs/en/14-payload-codec.md)** | Setup, [splitting and reassembly](./docs/en/14-payload-codec.md#splitting-after-compression), standalone decoding and rollback |
 | **[Submission tickets](./docs/en/15-submission.md)** | Per-call outcomes, observation deadlines, retries and group totals |

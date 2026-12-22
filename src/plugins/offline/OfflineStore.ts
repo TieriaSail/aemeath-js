@@ -11,6 +11,7 @@
  */
 
 import { openIndexedDatabase } from '../../utils/indexedDbOpen';
+import type { ConfirmedPart } from './QueuePersistence';
 import type { LogEntry } from '../../types';
 import type { PlatformAdapter } from '../../platform/types';
 import { getSdkSplitId } from '../../utils/splitIdentity';
@@ -40,17 +41,22 @@ export interface OfflineRecordMeta {
   lastRetryReason?: string;
   /** 已进入终态但物理删除失败；hydrate 时只能继续删除，绝不能重放 */
   terminal?: true;
+  /** Acknowledged coordinate retained only until all parts have completed. */
+  partDelivered?: true;
 }
 
 export interface OfflineRecord extends OfflineRecordMeta {
   /** Bounded logical receipt IDs. Never include the selector or its key. */
   sharedIds?: string[];
+  /** Cached progress from an earlier upload, stored once on a remaining member. */
+  confirmedParts?: readonly ConfirmedPart[];
   log: LogEntry;
 }
 
 export interface OfflineStore {
   readonly backend: OfflineBackend;
   put(record: OfflineRecord): Promise<void>;
+  putMany?(records: readonly OfflineRecord[]): Promise<void>;
   get(logId: string): Promise<OfflineRecord | null>;
   delete(logId: string): Promise<void>;
   /** 仅在初始化时调用一次，用于重建内存索引 */
@@ -76,6 +82,7 @@ function toMeta(record: OfflineRecord): OfflineRecordMeta {
     parkCount: record.parkCount,
     lastRetryReason: record.lastRetryReason,
     terminal: record.terminal,
+    partDelivered: record.partDelivered,
   };
 }
 
@@ -99,6 +106,7 @@ function isOfflineRecordMeta(value: unknown): value is OfflineRecordMeta {
     && (meta.parkCount === undefined
       || (Number.isSafeInteger(meta.parkCount) && meta.parkCount >= 0))
     && (meta.lastRetryReason === undefined || typeof meta.lastRetryReason === 'string')
+    && (meta.partDelivered === undefined || (meta.partDelivered === true && typeof meta.splitId === 'string'))
     && (meta.terminal === undefined || typeof meta.terminal === 'boolean');
 }
 
@@ -256,41 +264,51 @@ export function createKeyValueStore(
     writeValue(indexKey, JSON.stringify(metas));
   };
 
-  return {
-    backend: 'localstorage',
-
-    async put(record) {
+  // Publish the index last so readers cannot discover half a new split.
+  // KV has no transactions. On failure, restore any pre-existing bodies too.
+  const putBatch = async (records: readonly OfflineRecord[]): Promise<void> => {
+    const entries = records.map(record => {
       if (!isOfflineRecord(record)) {
         const invalidId = (record as unknown as { logId?: unknown })?.logId;
         throw new Error(`offline key-value record is invalid: ${String(invalidId ?? '')}`);
       }
       const key = recordKey(record.logId);
-      // put 同时承担新建与 retry deadline/attempts 更新。更新失败时必须恢复旧正文，
-      // 不能把此前已经可靠落盘的副本当作“本次新写入”直接删掉。
-      const previous = readValue(key);
-      const previousMetas = readIndex();
-      const nextMetas = previousMetas.filter((m) => m.logId !== record.logId);
-      nextMetas.push(toMeta(record));
-      const serialized = JSON.stringify(record);
-      try {
-        writeValue(key, serialized);
-        writeIndex(nextMetas);
-      } catch (err) {
+      return { key, previous: readValue(key), serialized: JSON.stringify(record) };
+    });
+    const previousMetas = readIndex();
+    const ids = new Set(records.map(record => record.logId));
+    const next = previousMetas.filter(meta => !ids.has(meta.logId));
+    next.push(...records.map(toMeta));
+    let attempted = 0;
+    try {
+      for (const entry of entries) {
+        attempted++;
+        writeValue(entry.key, entry.serialized);
+      }
+      writeIndex(next);
+    } catch (err) {
+      for (const { key, previous } of entries.slice(0, attempted)) {
         try {
           if (previous === null) removeValue(key);
           else writeValue(key, previous);
-        } catch {
-          /* ignore */
-        }
-        try {
-          if (previousMetas.length === 0) removeValue(indexKey);
-          else writeIndex(previousMetas);
-        } catch {
-          /* ignore */
-        }
-        throw err;
+        } catch { /* preserve the original error */ }
       }
+      try {
+        if (previousMetas.length === 0) removeValue(indexKey);
+        else writeIndex(previousMetas);
+      } catch { /* preserve the original error */ }
+      throw err;
+    }
+  };
+
+  return {
+    backend: 'localstorage',
+
+    async put(record) {
+      await putBatch([record]);
     },
+
+    putMany: putBatch,
 
     async get(logId) {
       const raw = readValue(recordKey(logId));
@@ -469,6 +487,17 @@ export async function createIndexedDbStore(dbName: string): Promise<OfflineStore
       return withStore('readwrite', (store) => requestToPromise(store.put(record)).then(() => undefined));
     },
 
+    putMany(records) {
+      if (!records.every(record => isOfflineRecord(record))) {
+        return Promise.reject(new Error('offline IndexedDB record is invalid'));
+      }
+      // Issue all requests synchronously. The transaction reports failure
+      // even if a later put throws before earlier requests can settle.
+      return withStore('readwrite', store => {
+        for (const record of records) store.put(record);
+      });
+    },
+
     get(logId) {
       return withStore('readonly', (store) =>
         requestToPromise<unknown>(store.get(logId)).then((record) => {
@@ -544,6 +573,8 @@ export interface CreateStoreOptions {
   keyPrefix: string;
   /** 清盘等场景要求命中指定后端，禁止把失败自动降级成另一个后端。 */
   allowFallback?: boolean;
+  /** 清盘只依赖读和删，不要求存储仍有写入探针的空间。 */
+  forPurge?: boolean;
   onFallback?: (from: string, reason: unknown) => void;
 }
 
@@ -571,7 +602,8 @@ export async function createOfflineStore(options: CreateStoreOptions): Promise<O
     }
   }
 
-  if (probeKeyValueStorage(platform, keyPrefix)) {
+  // clear() verifies removals directly, including on custom / unknown adapters.
+  if ((options.forPurge && preference === 'localstorage') || probeKeyValueStorage(platform, keyPrefix)) {
     return createKeyValueStore(platform, keyPrefix);
   }
   const error = new Error('key-value storage is not writable');

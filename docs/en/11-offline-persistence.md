@@ -32,10 +32,44 @@ initAemeath({
 });
 ```
 
-Once `upload` is configured, logs produced while offline are written to IndexedDB by
-default and replayed automatically once the network returns — surviving a full browser
-restart. Set `offlinePersistence: false` to opt out. Standard entry points then disable and
-purge both the Upload queue cache and OfflinePersistence records so no local copy remains.
+## Upgrading to 2.15 and recovering across days
+
+**Existing applications pick up the new defaults on upgrade.** With `upload` configured at a standard entry point, omitting `offlinePersistence`, passing `true` or specifying storage options alone selects `before-send`. A manually installed `OfflinePersistencePlugin` has the same default. Explicit strategies and retention settings still apply.
+
+| Situation | Recovery source | Default lifetime |
+| --- | --- | --- |
+| A request has started and acknowledgment is pending | Committed offline record, preferably IndexedDB in browsers | `offlinePersistence.ttl` is 7 days from `storedAt` |
+| The page closes immediately, before commit or while storage is unavailable | A successfully written emergency queue snapshot | `cache.ttl` is 48 hours (`172800000` ms) from `cachedAt` |
+
+Each copy expires independently when its age reaches its limit. Under the default policy, resetting or destroying the logger does not create a new emergency snapshot for fully committed records. The snapshot still covers outstanding writes, unsaved retry deadlines and uncommitted split progress. A snapshot written tonight can cover a restart tomorrow night. After three days recovery requires a valid offline record. The current policy also applies to surviving snapshots from older versions. Records older than the previous one-hour limit may replay. Older entries without `cachedAt` use the enqueue time.
+
+### Keeping the previous behavior or disabling local storage
+
+Set both options at first initialization to restore the old send timing and one-hour cache window. With `on-failure` alone, online sends proceed immediately and pauses, scheduled retries and parking can still trigger offline writes. The emergency cache still defaults to 48 hours.
+
+```typescript
+initAemeath({
+  upload,
+  offlinePersistence: { strategy: 'on-failure' },
+  cache: { ttl: 60 * 60 * 1000 },
+});
+```
+
+`cache.enabled: false` disables only the emergency snapshot. To prevent local retention, pass `offlinePersistence: false` at first initialization. This disables both stores and requests removal of existing copies even before you supply `upload`. Binding a transport later with `setUpload()` or another initialization preserves the opt-out. In the IIFE build, calling `init({ offlinePersistence: false })` again disables persistence. Call `destroy()` before initializing again to re-enable it.
+
+Cleanup targets known storage locations. On cold start, supply the original `cache.key` for a custom snapshot. For a custom offline store, opt out on the original instance. The SDK skips locations held by other active instances in the same SDK module and does not scan for unknown keys or databases. Reopening immediately waits for pending offline cleanup on the same resources. Unavailable storage or failed deletion can leave old copies behind.
+
+Opting out keeps pending logs in memory. Before switching accounts or tenants, drain or clear old data and isolate `cache.key`, `offlinePersistence.dbName` and `offlinePersistence.key` to avoid sending older records to a new destination.
+
+### Timing and recovery limits
+
+- Logging calls return immediately. With `before-send`, the SDK asynchronously stores filtered, sanitized and optionally encoded queue entries. Transport and `flush()` wait for the write. Normally `delivery:persisted` precedes `delivery:attempt`. For manual single-page setups, install Offline before Upload so startup replay can wait for storage. Upload alone provides only the emergency cache.
+- The upload cache, when enabled, keeps an emergency copy until commit. Offline then handles recovery. If both copies survive a restart, replay uses the same `logId` and honors server retry deadlines. IndexedDB commits split groups together. Single-context recovery retains acknowledged parts as proof until the group completes. KV attempts rollback on failure and cannot provide cross-key transactions.
+- During a split upload, the emergency cache keeps the acknowledged coordinates, log IDs and capture times with the remaining parts, without copying acknowledged payloads. Recovery validates the entire group and sends only unconfirmed parts. In single-context mode, a failed confirmation write triggers `delivery:persistence-unavailable` with reason `split-confirmation-failed`. The SDK retries the local write with backoff. If neither store can preserve progress before process termination, duplicate delivery remains possible.
+- Each pre-send storage wait is bounded at three seconds. On timeout or unavailable storage the SDK reports `delivery:persistence-unavailable` and continues best-effort delivery. Only rely on an offline copy after confirmation. Termination before the first write, cleared storage, expiry or eviction can prevent recovery. Expiry of the upload cache only affects that copy.
+- Online traffic now incurs local writes and extra latency before the first attempt. Storage uses plaintext JSON by default. Redact sensitive fields before storage. The browser IIFE entry applies `beforeSend` only when `payloadCodec` is installed. Otherwise redact data before calling the logger. IndexedDB defaults to 500 records or 2,000,000 bytes, KV to 100 records or 512,000 bytes, whichever limit comes first. At 50,000 bytes per record, the IndexedDB budget holds roughly 40 records.
+
+### Cross-tab setup
 
 Install the independent plugin only when a browser application really runs in several tabs:
 
@@ -54,12 +88,7 @@ logger.use(new UploadPlugin({ onUpload: upload }));
 logger.use(new OfflinePersistencePlugin());
 ```
 
-In the 2.6.0 beta, cross-tab mode requires the explicit installation order above. Do not call
-`initAemeath({ upload })` and add the plugin afterwards: the standard initializer has already
-started Upload cache recovery synchronously with the 2.5.2 semantics, and a plugin cannot retract
-a request that has already begun. This constraint preserves even the original cache-recovery
-timing for applications that do not opt in instead of delaying every application for a plugin that
-may never be installed.
+Install coordination first, followed by Upload and Offline. The coordinator claims committed records. Adding the coordinator after `initAemeath({ upload })` may be too late because startup recovery can already be underway.
 
 Without it, OfflinePersistence keeps its original single-context replay path: it does not elect a
 leader, open BroadcastChannel, or probe Web Locks. IndexedDB also stays on the 2.5.2 v1 `records`
@@ -88,7 +117,7 @@ is zero, then change both `dbName` and namespace; an already bound database cann
 | ---------------------------------------- | ------------------------------ | --------------------------------- |
 | Page refresh / close and reopen          | ✅                             | ✅                                |
 | Offline for a few minutes, then back     | ⚠️ Covers the paused queue     | ✅ Replays automatically          |
-| Close the browser offline, open tomorrow | ❌ 1-hour TTL expired          | ✅ 7 days by default              |
+| Close the browser offline, open tomorrow | ✅ If written less than 48 hours ago          | ✅ 7 days by default              |
 | Recoverable failure exhausts hot retries | ✅ Mirrors `parked` state      | ✅ Keeps durable copy             |
 | Storage medium                           | localStorage (~5MB per origin) | IndexedDB (2MB budget by default) |
 
@@ -105,6 +134,7 @@ OfflinePersistence uses a single-context state machine by default. Installing
 CrossTabDeliveryPlugin upgrades recovery ownership to the cross-tab lease state machine:
 
 ```
+        Before transport (default) ─────────► persist, send after commit or fall back on error or timeout
         Network drops
           │
           ├── UploadPlugin pauses the queue
@@ -127,12 +157,7 @@ CrossTabDeliveryPlugin upgrades recovery ownership to the cross-tab lease state 
               BroadcastChannel (wake only) ──► IDB election + group claim + fenced receipt
 ```
 
-Five decisions worth knowing about:
-
-**Delete on success, not on enqueue.** Deleting at enqueue time would throw away
-the only durable copy the moment an upload fails, so the persisted record survives
-until `upload:success`. The cost is a brief double copy; the benefit is that no
-single failure loses a log.
+**Clean up by acknowledgement.** Keep the durable copy when a request is queued or starts sending. A successful response clears only the matching record. A lost response can lead to another send with the same ID.
 
 **Explicit rejections are deleted too.** When the server answers `shouldRetry: false`
 or `retryReason: 'payload'`, replaying the log can only earn another rejection. The
@@ -150,7 +175,7 @@ low-latency wake hint and Web Locks only reduces election contention; neither is
 authority. Outcomes from an expired token are ignored, while a real success may still delete by
 stable `logId`.
 
-**Upload cache transfers before deletion.** On startup, the Upload queue mirror no longer races
+**Cross-tab recovery transfers the upload cache before deletion.** On startup, the Upload queue mirror no longer races
 OfflineStore. Recovered cache items are frozen and imported first; the old cache is removed only
 after every item commits or reaches an explicit terminal outcome. Another crash during transfer
 still has the original cache to recover from.
@@ -214,6 +239,7 @@ initAemeath({
 
 | Option              | Type                                      | Default                 | Description                                                                  |
 | ------------------- | ----------------------------------------- | ----------------------- | ---------------------------------------------------------------------------- |
+| `strategy` | `'on-failure' \| 'before-send'` | `'before-send'` | When to persist queue entries |
 | `storage`           | `'auto' \| 'indexeddb' \| 'localstorage'` | `'auto'`                | Preference; still falls back if unavailable                                  |
 | `ttl`               | `number`                                  | 7 days                  | Measured from the moment it was persisted                                    |
 | `maxEntries`        | `number`                                  | IDB 500 / KV 100        | Durable record limit and basis for the bounded transient write-intent buffer |
@@ -380,6 +406,10 @@ plugin.getStatus();
 
 await plugin.clear(); // wipe persisted copies and uncommitted write/delete intents
 ```
+
+With the default `before-send` policy, a successful `clear()` keeps existing queued and in-flight records in memory only. Sending or destroying the instance will not write them back to local storage. You can call it during initialization. The instance pauses replay from the offline store while clearing it. Logs added during cleanup follow the configured policy. Clearing storage cannot cancel a request already sent.
+
+Wait for `await plugin.clear()` before switching accounts or destroying the instance. The default policy verifies removal or replacement of this instance’s emergency snapshot. Cleanup skips a key claimed by another instance, even after that instance exits. Cleanup attempts to read and delete existing KV records even if a full store failed the startup write probe. The promise rejects if deletion cannot be verified or if the uploader changes during cleanup. Some copies may already have been removed because the stores cannot be cleared atomically. Resolve the cause before retrying. A retry includes records pending at the time of the new call.
 
 Do not add the Upload and persistence counts when you need the global picture: the same
 `logId` normally exists in memory and on disk. Use the unified query, which deduplicates by
