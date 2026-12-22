@@ -36,6 +36,8 @@ export interface NetworkErrorDetail {
  * Normalized network request event emitted by all instrumentation modules.
  */
 export interface NetworkEvent {
+  /** Dispatch-time link, never a completion-time identity lookup. */
+  link?: import('../observation/link').LinkV1;
   type: 'fetch' | 'xhr' | 'request';
   url: string;
   method: string;
@@ -69,6 +71,8 @@ export interface ResponseBodyCaptureContext {
  * Options controlling what data the instrumentation captures.
  */
 export interface InstrumentOptions {
+  /** An installed provider must return a live grant to observe this request. */
+  startObservation?: () => import('../observation/link').ResourceObservation | undefined;
   /** Return false to skip capturing a given URL (e.g. log upload endpoints). */
   shouldCapture: (url: string) => boolean;
   captureRequestBody: boolean;

@@ -2,6 +2,8 @@
 // The upload callback simulates an unreachable endpoint. Storage stays real.
 export async function runPayloadDeliveryContract({ loadModule = ref => import(ref), format = 'js' } = {}) {
   const { SubmissionPlugin } = await loadModule('/candidate/dist/plugins/SubmissionPlugin.' + format);
+  const { ObservationSession, ObservationPlugin, eventTransport } =
+    await loadModule('/candidate/dist/observation.' + format);
   const sdk = await loadModule('/candidate/dist/singleton.' + format);
   const { decodePayload, decodePayloadChunks, gzipJson } = await loadModule('/candidate/dist/payload-codec.' + format);
   const requireState = (condition, message) => { if (!condition) throw new Error(message); };
@@ -37,6 +39,10 @@ export async function runPayloadDeliveryContract({ loadModule = ref => import(re
         return { success: false, retryReason: 'network' };
       },
     });
+    const grant = { mode: 'send', policyVersion: 'p1' };
+    const session = new ObservationSession({ scope: 'example', identityEpoch: 1, grant });
+    const view = session.startView('first');
+    first.use(new ObservationPlugin(session.forLog));
     observe(first);
     const offline = first.getPluginInstance('offline-persistence');
     await offline.whenReady();
@@ -54,12 +60,20 @@ export async function runPayloadDeliveryContract({ loadModule = ref => import(re
     requireState(failures.length === 1 && !drops.length && !delivered.length, 'Network failure became terminal');
     sdk.resetAemeath();
 
+    session.changeIdentity(2);
+    session.authorize(grant);
+    session.startView('second');
     // Roll back both the writer and the identity policy. Keep the SDK queue and
     // independent reader. A new beforeSend must never rewrite a stored envelope.
     const restored = sdk.initAemeath({
       ...base, beforeSend(log) { prepared++; return log; },
-      upload: async log => { sent.push(log); return { success: true }; },
+      upload: eventTransport(async ({ batchId, events: [log] }) => {
+        sent.push(log);
+        return { status: 200, body: { version: 1, batchId,
+          results: [{ logId: log.logId, status: 'duplicate', sameContent: true, durable: true }] } };
+      }),
     });
+    restored.use(new ObservationPlugin(session.forLog));
     observe(restored);
     const replay = restored.getPluginInstance('offline-persistence');
     await replay.whenReady();
@@ -76,6 +90,10 @@ export async function runPayloadDeliveryContract({ loadModule = ref => import(re
       requireState(JSON.stringify(log.context.$ap) === JSON.stringify(queued.get(log.logId)), 'Envelope changed');
       const decoded = await decodePayload(log.context.$ap);
       requireState(decoded.status === 'ok' && decoded.value.text === text && !('secret' in decoded.value), 'Invalid replay body');
+      const link = decoded.value.link;
+      requireState(link?.viewId === view.link.viewId && link.sessionId === view.link.sessionId &&
+        link.runtimeId === view.link.runtimeId && link.identityEpoch === 1,
+        'Recovered snapshot was lost or rebound to another identity');
       sequences.push(decoded.value.sequence);
     }
     requireState(sequences.sort().join(',') === '1,2' && !drops.length, 'Missing or duplicated content');
@@ -83,6 +101,7 @@ export async function runPayloadDeliveryContract({ loadModule = ref => import(re
     await until(() => delivered.length >= 3, 'new plain log');
     requireState(sent.length === 3 && prepared === 3 && !sent[2].payloadMode && sent[2].context.plain === true,
       'Rollback changed the legacy path');
+    requireState(sent[2].context.link?.identityEpoch === 2, 'New observations used the old identity');
     sdk.resetAemeath();
 
     // One physical record must carry both logical IDs across storage, even

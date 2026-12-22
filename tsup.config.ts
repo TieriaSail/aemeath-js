@@ -5,6 +5,7 @@ export default defineConfig([
   {
     entry: {
       index: 'src/index.ts',
+      observation: 'src/observation/index.ts',
       'payload-codec': 'src/payload-codec/index.ts',
       'plugins/PayloadCodecPlugin': 'src/plugins/PayloadCodecPlugin.ts',
       'core/Logger': 'src/core/Logger.ts',

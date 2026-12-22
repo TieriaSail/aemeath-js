@@ -439,6 +439,14 @@ return normalizeErrorEvidence;
     if (captureStopped || window.__LOGGER_INITIALIZED__) return;
     if (window.__EARLY_ERRORS__.length >= MAX_ERRORS) return;
 
+    var observationKey;
+    try {
+      var bridge = Object.getOwnPropertyDescriptor(window, '__AEMEATH_EARLY_OBSERVATION__');
+      if (bridge && bridge.value) {
+        observationKey = {};
+        bridge.value.capture(observationKey);
+      }
+    } catch (ignored) { observationKey = null; }
     var normalized = normalizeEvidence(error.reason, {
       channel: error.type === 'error' ? 'global' : error.type,
       phase: 'early', message: error.message,
@@ -447,7 +455,7 @@ return normalizeErrorEvidence;
     // Getters may change lifecycle state or the public buffer while reading.
     if (captureStopped || window.__LOGGER_INITIALIZED__) return;
     if (window.__EARLY_ERRORS__.length >= MAX_ERRORS) return;
-    window.__EARLY_ERRORS__.push({
+    var captured = {
       type: error.type,
       message: normalized.value,
       stack: normalized.stack || null,
@@ -461,7 +469,14 @@ return normalizeErrorEvidence;
       src: error.src,
       timestamp: Date.now(),
       device: deviceInfo
-    });
+    };
+    if (observationKey) {
+      try { Object.defineProperty(captured, '__aemeathObservationKey', { value: observationKey }); }
+      catch (ignored) {}
+    }
+    if (!captureStopped && !window.__LOGGER_INITIALIZED__ && window.__EARLY_ERRORS__.length < MAX_ERRORS) {
+      window.__EARLY_ERRORS__.push(captured);
+    }
   }
 
   function onEarlyError(event) {

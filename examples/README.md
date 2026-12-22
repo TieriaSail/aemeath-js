@@ -1,5 +1,10 @@
 # Logger 示例代码
 
+## 3.x 可选观察 / Optional observation
+
+[observation.mjs](./observation.mjs) 在源码根目录运行 `npm run example:observation`，观察授权、日志上下文、跨页请求和回执。只使用本地模拟数据。
+Run `npm run example:observation` from the repository root for consent, logging, cross-page requests and receipts. All responses are simulated locally.
+
 ## 异常证据示例 / Error evidence examples
 
 - [手动捕获与诊断 / Manual capture and diagnostics](./1-error-capture/with-evidence.ts)

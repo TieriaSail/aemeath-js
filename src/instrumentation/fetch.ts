@@ -26,7 +26,7 @@ import { allowsCapture, observeFetchResult, readMethod, wrapMethod, plainNetwork
 import { shouldIgnoreNetworkCapture } from '../utils/ignoreNetworkCapture';
 
 import {
-  deliver, responseLimit, selectTargets, wantsResponse, type Subscriber, type Target,
+  deliver, responseLimit, selectTargets, finishContext, wantsRequest, wantsResponse, type Subscriber, type Target,
 } from './subscribers';
 
 interface ResponseBodyReadResult {
@@ -171,6 +171,7 @@ function readResponseBodyAtMost(
   response: Response,
   maxBytes: number,
   timeoutMs: number,
+  permitted: () => boolean,
 ): ResponseBodyReadTask {
   if (!response.body) {
     return {
@@ -214,6 +215,10 @@ function readResponseBodyAtMost(
     }
 
     while (true) {
+      if (!permitted()) {
+        cancelReader(reader);
+        return { bytes: new Uint8Array(), truncated: true };
+      }
       const readOutcome = reader.read().then(
         (result) => ({ kind: 'read' as const, result }),
         (error: unknown) => ({ kind: 'error' as const, error }),
@@ -228,6 +233,11 @@ function readResponseBodyAtMost(
       }
       if (outcome.kind === 'error') throw outcome.error;
 
+      // The last authorized subscriber can disappear while reader.read() is pending.
+      if (!permitted()) {
+        cancelReader(reader);
+        return { bytes: new Uint8Array(), truncated: true };
+      }
       const { done, value } = outcome.result;
       if (done) {
         return { bytes: joinChunks(chunks, bytesRead), truncated: false };
@@ -312,7 +322,7 @@ function installPatch(): boolean {
       const isRequest = typeof Request !== 'undefined' && input instanceof Request;
       method = (options.method ?? (isRequest ? input.method : 'GET')).toUpperCase();
       initialSubscribers = selectTargets(subscribers, url).filter(t => subscribers.includes(t.sub));
-      if (initialSubscribers.some(t => t.request)) {
+      if (initialSubscribers.some(t => wantsRequest(t))) {
         const body = options.body ?? (isRequest ? input.body : null);
         if (body != null) requestBody = captureRequestBody(body);
       }
@@ -323,6 +333,12 @@ function installPatch(): boolean {
     if (!initialSubscribers.length) return pending;
 
     function onResponse(response: Response): void {
+      // A request belongs to the subscribers that matched when it started.
+      // This prevents late subscribers and route changes from reclassifying it.
+      const matchingSubscribers = initialSubscribers.filter((target) =>
+        subscribers.includes(target.sub) && finishContext(target),
+      );
+      if (!matchingSubscribers.length) return;
       const duration = Date.now() - startTime;
       const event: NetworkEvent = {
         type: 'fetch',
@@ -335,11 +351,6 @@ function installPatch(): boolean {
         requestBody,
       };
 
-      // A request belongs to the subscribers that matched when it started.
-      // This prevents late subscribers and route changes from reclassifying it.
-      const matchingSubscribers = initialSubscribers.filter((target) =>
-        subscribers.includes(target.sub),
-      );
       const captureContext: ResponseBodyCaptureContext = {
         url,
         method,
@@ -377,7 +388,9 @@ function installPatch(): boolean {
         const timeout = Math.min(...remaining.map(t => normalizeCaptureTimeout(t.timeout)));
         try {
           const cloned = response.clone();
-          const task = readResponseBodyAtMost(cloned, maxSize, timeout);
+          const task = readResponseBodyAtMost(cloned, maxSize, timeout, () =>
+            remaining.some(target => subscribers.includes(target.sub) && wantsResponse(target)),
+          );
           const capture: ActiveCapture = {
             targets: new Set(remaining),
             task,
@@ -428,6 +441,10 @@ function installPatch(): boolean {
     }
 
     function onFailure(error: unknown): void {
+      const matching = initialSubscribers.filter(target =>
+        subscribers.includes(target.sub) && finishContext(target),
+      );
+      if (!matching.length) return;
       const navigatorOnLine = typeof navigator !== 'undefined' ? navigator.onLine : true;
       // Read `name` / `message` as plain properties instead of relying on
       // `instanceof Error`: cross-realm errors (iframe / worker / jsdom)
@@ -478,7 +495,7 @@ function installPatch(): boolean {
         errorDetail,
       };
 
-      notifySubscribers(initialSubscribers, event);
+      notifySubscribers(matching, event);
     }
 
     return observeFetchResult(pending, onResponse, onFailure);

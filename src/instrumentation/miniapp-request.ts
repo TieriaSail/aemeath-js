@@ -9,7 +9,7 @@
  * - Safe restoration: only restores if no third-party patch was applied after ours.
  */
 
-import { deliver, selectTargets, type Subscriber } from './subscribers';
+import { current, deliver, selectTargets, wantsRequest, type Subscriber } from './subscribers';
 import type { NetworkEvent, NetworkHandler, InstrumentOptions, Unsubscribe } from './types';
 import { readMethod, wrapMethod } from '../utils/networkHooks';
 import { shouldIgnoreNetworkCapture } from '../utils/ignoreNetworkCapture';
@@ -91,12 +91,12 @@ function installPatch(api: MiniAppRequestAPI, state: PatchState): boolean {
       } else {
         const method = (methodValue || 'GET').toUpperCase();
         const timestamp = Date.now();
-        const requestBody = targets.some((t) => t.request)
+        const requestBody = targets.some((t) => wantsRequest(t))
           ? snapshotData(descriptors.data?.value)
           : undefined;
 
         const observe = (success: boolean, result: Record<string, unknown>) => {
-          if (!targets.some(target => active(target.sub))) return;
+          if (!targets.some(target => active(target.sub) && current(target))) return;
           const field = (key: string) => Object.getOwnPropertyDescriptor(result, key)?.value;
           const event: NetworkEvent = {
             type: 'request',

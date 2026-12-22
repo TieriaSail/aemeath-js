@@ -1,0 +1,51 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Recording segment receipt v1",
+  "type": "object",
+  "properties": {
+    "version": {
+      "const": 1
+    },
+    "scope": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9_.:-]{1,128}$"
+    },
+    "identityEpoch": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
+    "recordingId": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9_.:-]{1,128}$"
+    },
+    "index": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
+    "sha256": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "status": {
+      "enum": [
+        "accepted",
+        "duplicate"
+      ]
+    },
+    "durable": {
+      "const": true
+    }
+  },
+  "required": [
+    "version",
+    "scope",
+    "identityEpoch",
+    "recordingId",
+    "index",
+    "sha256",
+    "status",
+    "durable"
+  ]
+}

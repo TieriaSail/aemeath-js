@@ -15,6 +15,8 @@
   <b>English</b> | <a href="./README.zh_CN.md">中文</a>
 </p>
 
+> **3.x is in development and unpublished.** Existing 2.x calls remain supported. See the [optional API and runnable example](#observation).
+
 ---
 
 ## What it does
@@ -619,3 +621,67 @@ Issues and feature requests are welcome! Feel free to [open an issue](https://gi
 ---
 
 > Built with AI assistance.
+
+<a id="observation"></a>
+
+## Optional observation (3.0.0-beta.1)
+
+The optional `aemeath-js/observation` entry has no recorder or server dependency.
+Create one session per runtime after permission is granted. No grant means off.
+`local` permits manual measurements only. `send` additionally allows opted-in
+log and network observations. Neither setting changes pre-existing logger options.
+
+With dependencies installed in the 3.x checkout, run `npm run example:observation`. This builds the SDK and runs `examples/observation.mjs` with local fixtures. `npm run verify` also compiles and executes both translated examples from the packed archive as ESM and CommonJS.
+
+**From 2.x.** Keep your existing `initAemeath` or `AemeathLogger` setup. Install `ObservationPlugin` once and keep the existing uploader. The snippet owns its local logger. Let the host dispose of any shared instance. An existing `context.link` is preserved. The runnable example covers two requests per action, completion after navigation, receipt retries and identity changes.
+
+<!-- observation-example -->
+```ts
+import { AemeathLogger } from 'aemeath-js'
+import { ObservationSession, ObservationPlugin } from 'aemeath-js/observation'
+
+export function observe() {
+  const logger = new AemeathLogger({ enableConsole: false })
+  const session = new ObservationSession({
+    scope: 'demo', identityEpoch: 1, grant: { mode: 'send', policyVersion: 'p1' },
+    automaticActions: ['play'], idleTimeoutMs: 1800000,
+    budget: { samplesPerMinute: 300, resourcesPerMinute: 600, logsPerMinute: 500, sessionBytes: 4194304 }
+  })
+  try {
+    logger.use(new ObservationPlugin(session.forLog))
+    const view = session.startView('player')
+    logger.info('ready')
+    const play = session.startAction('play')
+    const request = play?.request() // Mark dispatch without network I/O
+    const link = request?.completion() // In production call this when the request settles
+    const result = play?.end('success')
+    return { link, result, summary: view?.end()?.view }
+  } finally {
+    logger.destroy()
+    session.destroy()
+  }
+}
+```
+
+- Use opaque ASCII IDs up to 128 characters. Missing measurements are valid.
+  Pass the same source object to `autoAction(name, source)` and `startAction`
+  for one interaction. Automatic actions require a host adapter and an allowlist.
+  `startDuration` creates a sample, not a new user action. `lastView()` keeps a
+  single closed view. Pending actions and resources do not change a closed summary.
+- Pass `startObservation: session.startResource` to one NetworkPlugin instance.
+  Body observation requires `bodies: true` and the relevant network options.
+  `status().budget` accounts for newly created observation metadata and reserved
+  outcomes only. It does not limit business payloads. Handle upload limits separately.
+- Optional `const detach = session.attachEarly()` links subsequent events from
+  the matching early capture script to this session until handoff. Install before
+  the first error and keep it attached through logger initialization. Call `detach()`
+  at teardown. No link is added to standalone fallback JSON or older errors.
+- `pause()` invalidates handles. `resume()` starts a new clock anchor. Use
+  `changeIdentity(nextEpoch)` and reauthorize on account changes. `revoke()` stops
+  new observations. Delete already delivered or persisted copies separately.
+- `eventTransport(post)` adapts the existing upload callback to one attempt.
+  Return an object with own HTTP status and decoded body fields. Match version 1,
+  batchId and a single results item by logId. Accepted and duplicate require durable
+  true, duplicates require sameContent true, final fragments require completedGroup.
+  Only the upload queue retries. Do not treat an HTTP 200 alone as delivery.
+  Optional receipt fields must also be valid. Use nonnegative safe integers for retry delays. Malformed receipts leave the item eligible for retry.

@@ -1,3 +1,4 @@
+import type { ResourceObservation, LinkV1 } from '../observation/link';
 import { allowsCapture } from '../utils/networkHooks';
 import type { InstrumentOptions, NetworkEvent, NetworkHandler } from './types';
 
@@ -8,6 +9,8 @@ export interface Subscriber {
 
 export interface Target {
   readonly sub: Subscriber;
+  readonly observation?: ResourceObservation;
+  completion?: LinkV1;
   readonly request: boolean;
   readonly response: boolean;
   readonly limit: number;
@@ -27,10 +30,22 @@ export function selectTargets(subscribers: Subscriber[], url: string): Target[] 
     try {
       const o = sub.options;
       if (allowsCapture(o.shouldCapture(url))) {
+        const start = o.startObservation;
+        const observation = start?.();
+        if (start && (!observation || typeof observation.active !== 'function')) {
+          // A grant provider is synchronous. Consume an accidental async rejection
+          // without consulting an arbitrary then getter or opting this target in.
+          if (observation) {
+            try { void Promise.prototype.then.call(observation, undefined, () => {}); } catch { /* not a promise */ }
+          }
+          continue;
+        }
+        if (observation && observation.active() !== true) continue;
+        const bodies = !observation || observation.allowsBody() === true;
         targets.push({
-          sub,
-          request: o.captureRequestBody,
-          response: o.captureResponseBody,
+          sub, observation,
+          request: bodies && o.captureRequestBody,
+          response: bodies && o.captureResponseBody,
           limit: limit(o.maxResponseBodySize),
           filter: o.shouldCaptureResponseBody,
           timeout: o.responseBodyCaptureTimeout,
@@ -43,9 +58,32 @@ export function selectTargets(subscribers: Subscriber[], url: string): Target[] 
   return targets;
 }
 
+export function current(target: Target): boolean {
+  try { return !target.observation || target.observation.active() === true; }
+  catch { return false; }
+}
+
+export function wantsRequest(target: Target): boolean {
+  try {
+    return target.request && current(target) && target.sub.options.captureRequestBody &&
+      (!target.observation || target.observation.allowsBody() === true);
+  } catch { return false; }
+}
+
+// Preserve the response page even when Fetch body processing finishes on a later page.
+export function finishContext(target: Target): boolean {
+  if (!current(target)) return false;
+  if (!target.observation) return true;
+  try {
+    target.completion ??= target.observation.completion();
+    return !!target.completion && current(target);
+  } catch { return false; }
+}
+
 export function wantsResponse(target: Target): boolean {
   try {
-    return target.response && target.sub.options.captureResponseBody;
+    return target.response && current(target) && target.sub.options.captureResponseBody &&
+      (!target.observation || target.observation.allowsBody() === true);
   } catch {
     return false;
   }
@@ -80,13 +118,14 @@ export function deliver(
 ): void {
   for (const target of targets) {
     const { sub } = target;
-    if (!active(sub)) continue;
+    if (!active(sub) || !finishContext(target)) continue;
     try {
       const projected = { ...event };
+      if (target.completion) projected.link = target.completion;
       if (event.errorDetail) projected.errorDetail = { ...event.errorDetail };
       if (readResponse && wantsResponse(target))
         Object.assign(projected, readResponse(target));
-      if (!target.request || !sub.options.captureRequestBody) delete projected.requestBody;
+      if (!wantsRequest(target)) delete projected.requestBody;
       else if (event.requestBody !== undefined) {
         projected.requestBody = copyObservedBody(event.requestBody);
       }
@@ -96,7 +135,7 @@ export function deliver(
         delete projected.responseMessage;
         delete projected.responseBodyTruncated;
       }
-      if (!active(sub)) continue;
+      if (!active(sub) || !current(target)) continue;
       const result: unknown = sub.handler(projected);
       if (result !== null && typeof result === 'object') {
         // An async observer can reject after delivery. Use the native Promise

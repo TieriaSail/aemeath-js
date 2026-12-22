@@ -1,3 +1,5 @@
+import { ObservationPlugin, ObservationSession } from '../src/observation';
+import { forwardEarlyError } from '../src/utils/forwardEarlyError';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AemeathLogger } from '../src/core/Logger';
 import { observationMetadata, observationPreparation } from '../src/core/observation';
@@ -90,4 +92,23 @@ describe('durable observation preparation', () => {
     }
     logger.info('ordinary still works'); expect(listener).toHaveBeenCalledTimes(1);
   });
+});
+
+it('does not attribute a restored observation or an early error to the current viewer', () => {
+  const { logger, owner, input } = setup();
+  const s = new ObservationSession({ scope: 'example', identityEpoch: 9, grant: { mode: 'send', policyVersion: 'current' } });
+  const provider = vi.fn(s.forLog);
+  logger.use(new ObservationPlugin(provider));
+  const prepared = logger[observationPreparation](owner, input);
+  expect(prepared).toMatchObject({ state: 'prepared' });
+  if (prepared.state === 'prepared') expect(prepared.entries[0].context).not.toHaveProperty('link');
+  const received: LogEntry[] = [];
+  logger.on('log', e => { received.push(e); });
+  forwardEarlyError(logger, { type: 'error', message: 'startup', stack: null, timestamp: 1,
+    device: { ua: '', lang: '', screen: '', url: '', time: 1 } });
+  expect(received).toHaveLength(1);
+  expect(received[0].context?.link).toBeUndefined();
+  expect(provider).not.toHaveBeenCalled();
+  logger.info('current');
+  expect(received[1].context?.link).toMatchObject({ identityEpoch: 9 });
 });

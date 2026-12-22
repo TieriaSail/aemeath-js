@@ -82,3 +82,128 @@ for (const mode of ['native', 'plugin-default', 'singleton-default', 'singleton-
     expect(result).toEqual({ mode, mounted: true, clicked: true, storage: true, fetch: true, xhr: true, globalEvents: true, captureControl: true });
   });
 }
+
+test('packed observation preserves native calls and offline ownership across tabs', async ({ context, page }) => {
+  const errors: string[] = [];
+  const origin = 'https://aemeath-release.test';
+  const open = async (p: typeof page) => {
+    p.on('pageerror', error => errors.push(error.message));
+    await p.goto(origin + '/');
+  };
+  await context.route('**/*', async route => {
+    const url = new URL(route.request().url());
+    if (url.origin !== origin) {
+      errors.push('Unexpected request');
+      return route.abort();
+    }
+    if (url.pathname === '/') return route.fulfill({ contentType: 'text/html', body: '<!doctype html><title>Test</title>' });
+    if (url.pathname === '/offline') return route.abort('internetdisconnected');
+    if (url.pathname === '/business-api') return route.fulfill({ contentType: 'application/json', body: '{"code":42}' });
+    if (!url.pathname.startsWith('/candidate/dist/')) return route.abort();
+    const path = join(candidate, url.pathname.slice('/candidate/'.length));
+    await route.fulfill({ contentType: 'application/javascript', body: readFileSync(path) });
+  });
+  await open(page);
+  const original = await page.evaluate(async () => {
+    const load = (path: string) => import('/candidate/dist/' + path + '.js');
+    const { ObservationSession, ObservationPlugin } = await load('observation');
+    const { instrumentFetch } = await load('instrumentation/fetch');
+    const { instrumentXHR } = await load('instrumentation/xhr');
+    const { initAemeath } = await load('singleton');
+    const session = new ObservationSession({ scope: 'test', identityEpoch: 1,
+      grant: { mode: 'send', policyVersion: 'p1' } });
+    const first = session.startView('page');
+    const native = window.fetch, open = XMLHttpRequest.prototype.open;
+    const exercise = async () => {
+      const results: string[] = [];
+      const extracted = window.fetch;
+      const request = '/business-api';
+      for (const call of [() => fetch(request), () => extracted(request),
+        ...[window, undefined, null, {}].map(receiver => () => Reflect.apply(extracted, receiver, [request]))]) {
+        try { results.push(await (await call()).text()); }
+        catch (e) { results.push((e as Error).name); }
+      }
+      for (const receiver of [null, undefined, {}]) {
+        try { Reflect.apply(XMLHttpRequest.prototype.open, receiver, ['GET', request]); results.push('ok'); }
+        catch (e) { results.push((e as Error).name); }
+      }
+      return results;
+    };
+    const before = await exercise();
+    type Event = { link: { viewId: string; observedViewId: string }; type: string };
+    const events: Event[] = [];
+    const options = { shouldCapture: () => true, startObservation: session.startResource,
+      captureRequestBody: true, captureResponseBody: true, maxResponseBodySize: 1000 };
+    const record = (event: Event) => events.push(event);
+    const offFetch = instrumentFetch(record, options);
+    const offXHR = instrumentXHR(record, options);
+    if (window.fetch === native || XMLHttpRequest.prototype.open === open) throw Error('Hooks not installed');
+    try {
+      if (JSON.stringify(await exercise()) !== JSON.stringify(before)) throw Error('Changed native invocation');
+      if (!events.some(e => e.type === 'fetch')) throw Error('Fetch not observed');
+      const xhr = new XMLHttpRequest();
+      const loaded = new Promise<void>((resolve, reject) => {
+        xhr.onloadend = function () {
+          if (this === xhr && xhr.status === 200) resolve();
+          else reject(Error('Changed XHR callback'));
+        };
+      });
+      xhr.open('GET', '/business-api');
+      xhr.send();
+      const second = session.startView('page');
+      await loaded;
+      const event = events.find(e => e.type === 'xhr');
+      if (!event || event.link.viewId !== first.link.viewId || event.link.observedViewId !== second.link.viewId ||
+          events.some(e => 'responseBody' in e || 'responseCode' in e)) throw Error('Bad dispatch or grant');
+    } finally { offXHR(); offFetch(); }
+    if (window.fetch !== native || XMLHttpRequest.prototype.open !== open) throw Error('Hooks not restored');
+    const logger = initAemeath({ enableConsole: false, errorCapture: false, browserApiErrors: false,
+      network: { enabled: false }, cache: { enabled: false }, queue: { suspectedOfflineThreshold: 1, concurrency: 1 },
+      offlinePersistence: { storage: 'indexeddb', dbName: 'observation-test', key: 'pair' },
+      upload: async () => {
+        try { await fetch('/offline'); return { success: true }; }
+        catch { return { success: false, retryReason: 'network' }; }
+      } });
+    logger.use(new ObservationPlugin(session.forLog));
+    const offline = logger.getPluginInstance('offline-persistence');
+    await offline.whenReady();
+    if (offline.getStatus().backend !== 'indexeddb') throw Error('IndexedDB missing');
+    const persisted = new Promise<string>(resolve => {
+      logger.on('delivery:persisted', (e: { logId: string }) => resolve(e.logId));
+    });
+    logger.track('sample');
+    return { logId: await persisted, link: session.forLog() };
+  });
+  // Only the persisted identity may survive this realm, including after a new user signs in.
+  const next = await context.newPage();
+  await open(next);
+  await page.close();
+  const restored = await next.evaluate(async () => {
+    const load = (path: string) => import('/candidate/dist/' + path + '.js');
+    const { initAemeath } = await load('singleton');
+    const { ObservationSession, ObservationPlugin, eventTransport } = await load('observation');
+    const session = new ObservationSession({ scope: 'test', identityEpoch: 2,
+      grant: { mode: 'send', policyVersion: 'p2' } });
+    const sent: unknown[] = [];
+    const logger = initAemeath({ enableConsole: false, errorCapture: false, browserApiErrors: false,
+      network: { enabled: false }, cache: { enabled: false },
+      offlinePersistence: { storage: 'indexeddb', dbName: 'observation-test', key: 'pair' },
+      upload: eventTransport(async (batch: { batchId: string; events: { logId: string }[] }) => {
+        sent.push(...batch.events);
+        return { status: 200, body: { version: 1, batchId: batch.batchId,
+          results: batch.events.map(e => ({ logId: e.logId, status: 'accepted', durable: true })) } };
+      }) });
+    logger.use(new ObservationPlugin(session.forLog));
+    const offline = logger.getPluginInstance('offline-persistence');
+    await offline.whenReady();
+    const deadline = Date.now() + 8000;
+    while ((!sent.length || offline.getStatus().pending) && Date.now() < deadline)
+      await new Promise(resolve => setTimeout(resolve, 20));
+    return { sent, pending: offline.getStatus().pending };
+  });
+  expect(restored.pending).toBe(0);
+  expect(restored.sent).toHaveLength(1);
+  expect(restored.sent[0]).toMatchObject({ logId: original.logId,
+    context: { link: { sessionId: original.link.sessionId, viewId: original.link.viewId, identityEpoch: 1 } } });
+  expect(errors).toEqual([]);
+});

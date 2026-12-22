@@ -1,6 +1,6 @@
 {
   "name": "aemeath-js",
-  "version": "2.15.0-beta.0",
+  "version": "3.0.0-beta.1",
   "description": "A modular, type-safe logging system with plugin architecture",
   "keywords": [
     "logger",
@@ -38,6 +38,11 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js",
       "require": "./dist/index.cjs"
+    },
+    "./observation": {
+      "types": "./dist/observation.d.ts",
+      "import": "./dist/observation.js",
+      "require": "./dist/observation.cjs"
     },
     "./payload-codec": {
       "types": "./dist/payload-codec.d.ts",
@@ -183,10 +188,11 @@
   ],
   "homepage": "https://github.com/TieriaSail/aemeath-js#readme",
   "scripts": {
+    "example:observation": "npm run build && node examples/observation.mjs",
     "build": "npm run generate:error-capture && tsup",
     "dev": "tsup --watch",
     "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.tests.json && tsc --noEmit -p tsconfig.examples.json && tsc --noEmit -p tsconfig.release-tests.json",
-    "verify": "node scripts/generate-error-capture.mjs --check && npm run typecheck && npm run build && npm test && npm run test:artifacts && npm run test:release:package",
+    "verify": "node scripts/check-contracts.mjs && node scripts/check-release-policy.mjs && node scripts/generate-error-capture.mjs --check && npm run typecheck && npm run build && npm test && npm run test:artifacts && npm run test:release:package && node scripts/check-observation-examples.mjs",
     "test": "vitest run",
     "test:watch": "vitest",
     "test:coverage": "vitest run --coverage",

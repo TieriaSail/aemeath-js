@@ -1,3 +1,4 @@
+import { takeEarly } from '../observation/early';
 import { normalizeCapturedError } from './errorEvidence';
 /**
  * 早期错误统一转发 helper
@@ -95,8 +96,10 @@ export function forwardEarlyError(
   err.captureTimestamp = earlyError.timestamp;
   err.device = earlyError.device;
 
+  const link = takeEarly(earlyError);
   logger.error(`Early ${earlyError.type} error`, {
     error: err,
+    ...(link ? { context: { link } } : {}),
     // additive：仅追加 source 标签，不覆盖 errorCategory（由 Logger 自动识别为 'early'）
     tags: { source: 'early-error' },
   });

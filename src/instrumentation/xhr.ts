@@ -20,7 +20,7 @@ import { safeParseJSON, extractBusinessInfo, captureRequestBody } from './helper
 import { readMethod, wrapMethod, plainNetworkInput, pendingXHRListeners } from '../utils/networkHooks';
 import { shouldIgnoreNetworkCapture } from '../utils/ignoreNetworkCapture';
 
-import { deliver, responseLimit, selectTargets, type Subscriber } from './subscribers';
+import { current, deliver, responseLimit, selectTargets, wantsRequest, type Subscriber } from './subscribers';
 
 const pending = pendingXHRListeners();
 let subscribers: Subscriber[] = [];
@@ -99,7 +99,7 @@ function installPatch(): boolean {
       method: request.method,
       url: request.url,
       startTime,
-      requestBody: targets.some((t) => t.request) ? captureRequestBody(body) : undefined,
+      requestBody: targets.some((t) => wantsRequest(t)) ? captureRequestBody(body) : undefined,
     };
     const active = (sub: Subscriber) =>
       opened.get(this) === request && subscribers.includes(sub);
@@ -108,7 +108,7 @@ function installPatch(): boolean {
     const cleanup = (onlyInactive = false) => {
       if (onlyInactive) {
         targets = targets.filter(t => active(t.sub));
-        if (!targets.some(t => t.request)) info.requestBody = undefined;
+        if (!targets.some(t => wantsRequest(t))) info.requestBody = undefined;
         if (targets.length) return;
       }
       untrack?.();
@@ -265,7 +265,7 @@ function installPatch(): boolean {
     // listeners must keep their original return and exception semantics.
     const guard = (observe: () => void) => () => {
       if (isRecorded) return;
-      if (!targets.some(target => active(target.sub))) return cleanup();
+      if (!targets.some(target => active(target.sub) && current(target))) return cleanup();
       try {
         observe();
       } catch {

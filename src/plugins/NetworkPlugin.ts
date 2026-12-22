@@ -29,6 +29,7 @@ import { RouteMatcher, type RouteMatchConfig } from '../utils/routeMatcher';
 export type { NetworkErrorType, NetworkErrorDetail } from '../instrumentation/types';
 
 export interface NetworkLog {
+  link?: NetworkEvent['link'];
   type: 'fetch' | 'xhr' | 'request';
   url: string;
   method: string;
@@ -64,6 +65,7 @@ function normalizePositiveInteger(value: number | undefined, fallback: number): 
 }
 
 export interface NetworkPluginOptions {
+  startObservation?: InstrumentOptions['startObservation'];
   interceptFetch?: boolean;
   interceptXHR?: boolean;
   urlFilter?: (url: string) => boolean;
@@ -113,10 +115,10 @@ export interface NetworkPluginOptions {
 type NetworkPluginConfig = Required<
   Omit<
     NetworkPluginOptions,
-    'urlFilter' | 'logTypes' | 'slowRequestExcludePatterns' | 'miniAppAPI' | 'routeMatch' | 'ignoreErrorTypes' | 'captureAborted' | 'shouldCaptureResponseBody'
+    'startObservation' | 'urlFilter' | 'logTypes' | 'slowRequestExcludePatterns' | 'miniAppAPI' | 'routeMatch' | 'ignoreErrorTypes' | 'captureAborted' | 'shouldCaptureResponseBody'
   >
 > &
-  Pick<NetworkPluginOptions, 'urlFilter' | 'miniAppAPI' | 'shouldCaptureResponseBody'> & {
+  Pick<NetworkPluginOptions, 'startObservation' | 'urlFilter' | 'miniAppAPI' | 'shouldCaptureResponseBody'> & {
     logTypes: Set<NetworkLogType>;
     slowRequestExcludePatterns: string[];
     ignoreErrorTypes: Set<NetworkErrorType>;
@@ -153,6 +155,7 @@ export class NetworkPlugin implements AemeathPlugin {
     this.config = {
       interceptFetch: options.interceptFetch ?? true,
       interceptXHR: options.interceptXHR ?? true,
+      startObservation: options.startObservation,
       urlFilter: options.urlFilter,
       logTypes: new Set(options.logTypes ?? defaultLogTypes),
       captureRequestBody: options.captureRequestBody ?? true,
@@ -213,6 +216,7 @@ export class NetworkPlugin implements AemeathPlugin {
     return {
       // Route ownership is fixed when the request starts. Fetch instrumentation
       // keeps that subscriber snapshot until the response event is emitted.
+      startObservation: this.config.startObservation,
       shouldCapture: (url: string) =>
         this.routeMatcher.shouldCapture(this.platform.getCurrentPath()) &&
         this.shouldCapture(url),
@@ -226,6 +230,7 @@ export class NetworkPlugin implements AemeathPlugin {
 
   private handleNetworkEvent = (event: NetworkEvent): void => {
     this.recordRequest({
+      link: event.link,
       type: event.type,
       url: event.url,
       method: event.method,
@@ -381,6 +386,7 @@ export class NetworkPlugin implements AemeathPlugin {
       timestamp: log.timestamp,
     };
 
+    if (log.link) context['link'] = log.link;
     if (log.responseCode !== undefined) context['responseCode'] = log.responseCode;
     if (log.responseMessage) context['responseMessage'] = log.responseMessage;
     if (this.config.captureRequestBody && log.requestBody !== undefined) {

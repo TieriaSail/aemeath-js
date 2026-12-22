@@ -1,0 +1,233 @@
+{
+  "valid": [
+    {
+      "version": 1,
+      "scope": "demo",
+      "identityEpoch": 7,
+      "sessionId": "s-1",
+      "runtimeId": "r-1",
+      "viewId": "v-1",
+      "policyVersion": "p-1",
+      "occurredAtMs": 1700000000000,
+      "elapsedMs": 0,
+      "clockEpoch": 0,
+      "clockQuality": "monotonic",
+      "sampleRate": 1
+    },
+    {
+      "version": 1,
+      "scope": "demo",
+      "identityEpoch": 7,
+      "sessionId": "s-1",
+      "runtimeId": "r-1",
+      "viewId": "v-1",
+      "policyVersion": "p-1",
+      "occurredAtMs": 1700000000000,
+      "elapsedMs": 0,
+      "clockEpoch": 0,
+      "clockQuality": "monotonic",
+      "sampleRate": 1,
+      "future": true
+    },
+    {
+      "version": 1,
+      "scope": "demo",
+      "identityEpoch": 7,
+      "sessionId": "s-1",
+      "runtimeId": "r-1",
+      "viewId": "v-1",
+      "policyVersion": "p-1",
+      "occurredAtMs": 1700000000000,
+      "elapsedMs": 0,
+      "clockEpoch": 2,
+      "clockQuality": "discontinuous",
+      "sampleRate": 1,
+      "actionId": "a1",
+      "resourceId": "q1",
+      "observedViewId": "v2"
+    }
+  ],
+  "invalid": [
+    {
+      "version": 2,
+      "scope": "demo",
+      "identityEpoch": 7,
+      "sessionId": "s-1",
+      "runtimeId": "r-1",
+      "viewId": "v-1",
+      "policyVersion": "p-1",
+      "occurredAtMs": 1700000000000,
+      "elapsedMs": 0,
+      "clockEpoch": 0,
+      "clockQuality": "monotonic",
+      "sampleRate": 1
+    },
+    {
+      "version": 1,
+      "scope": "demo",
+      "identityEpoch": -1,
+      "sessionId": "s-1",
+      "runtimeId": "r-1",
+      "viewId": "v-1",
+      "policyVersion": "p-1",
+      "occurredAtMs": 1700000000000,
+      "elapsedMs": 0,
+      "clockEpoch": 0,
+      "clockQuality": "monotonic",
+      "sampleRate": 1
+    },
+    {
+      "version": 1,
+      "scope": "demo",
+      "identityEpoch": 7,
+      "sessionId": "s-1",
+      "runtimeId": "r-1",
+      "viewId": "v-1",
+      "policyVersion": "p-1",
+      "occurredAtMs": 1700000000000,
+      "elapsedMs": 0,
+      "clockEpoch": 0.1,
+      "clockQuality": "monotonic",
+      "sampleRate": 1
+    },
+    {
+      "version": 1,
+      "scope": "demo",
+      "identityEpoch": 7,
+      "sessionId": "s-1",
+      "runtimeId": "",
+      "viewId": "v-1",
+      "policyVersion": "p-1",
+      "occurredAtMs": 1700000000000,
+      "elapsedMs": 0,
+      "clockEpoch": 0,
+      "clockQuality": "monotonic",
+      "sampleRate": 1
+    },
+    {
+      "version": 1,
+      "scope": "invalid value",
+      "identityEpoch": 7,
+      "sessionId": "s-1",
+      "runtimeId": "r-1",
+      "viewId": "v-1",
+      "policyVersion": "p-1",
+      "occurredAtMs": 1700000000000,
+      "elapsedMs": 0,
+      "clockEpoch": 0,
+      "clockQuality": "monotonic",
+      "sampleRate": 1
+    },
+    {
+      "version": 1,
+      "scope": "demo",
+      "identityEpoch": 7,
+      "sessionId": "s-1",
+      "runtimeId": "r-1",
+      "viewId": "v-1",
+      "policyVersion": "p-1",
+      "occurredAtMs": 1700000000000,
+      "elapsedMs": 0,
+      "clockEpoch": 0,
+      "clockQuality": "monotonic",
+      "sampleRate": 1.1
+    },
+    {
+      "version": 1,
+      "scope": "demo",
+      "identityEpoch": 7,
+      "sessionId": "s-1",
+      "runtimeId": "r-1",
+      "viewId": "v-1",
+      "policyVersion": "p-1",
+      "occurredAtMs": 1700000000000,
+      "elapsedMs": 0,
+      "clockEpoch": 0,
+      "clockQuality": "bad",
+      "sampleRate": 1
+    },
+    {
+      "version": 1,
+      "scope": "demo",
+      "identityEpoch": 7,
+      "sessionId": "s-1",
+      "runtimeId": "r-1",
+      "viewId": "v-1",
+      "policyVersion": "p-1",
+      "occurredAtMs": 1700000000000,
+      "elapsedMs": 0,
+      "clockEpoch": 0,
+      "clockQuality": "monotonic",
+      "sampleRate": 1,
+      "observedViewId": "v2"
+    },
+    {
+      "version": 1,
+      "scope": "demo",
+      "identityEpoch": 7,
+      "sessionId": "s-1",
+      "runtimeId": "r-1",
+      "viewId": "v-1",
+      "policyVersion": "p-1",
+      "occurredAtMs": 9007199254740992,
+      "elapsedMs": 0,
+      "clockEpoch": 0,
+      "clockQuality": "monotonic",
+      "sampleRate": 1
+    },
+    {
+      "version": 1,
+      "scope": "demo",
+      "identityEpoch": 7,
+      "sessionId": "s-1",
+      "runtimeId": "r-1",
+      "viewId": null,
+      "policyVersion": "p-1",
+      "occurredAtMs": 1700000000000,
+      "elapsedMs": 0,
+      "clockEpoch": 0,
+      "clockQuality": "monotonic",
+      "sampleRate": 1
+    }
+  ],
+  "retry": [
+    {
+      "elapsedMs": 180,
+      "status": 404
+    },
+    {
+      "elapsedMs": 240,
+      "status": 200
+    },
+    {
+      "elapsedMs": 1250,
+      "outcome": "success"
+    }
+  ],
+  "clock": [
+    {
+      "wall": 100,
+      "tick": 0,
+      "epoch": 0,
+      "elapsed": 0
+    },
+    {
+      "wall": 120,
+      "tick": 20,
+      "epoch": 0,
+      "elapsed": 20
+    },
+    {
+      "wall": 9000,
+      "tick": 25,
+      "epoch": 1,
+      "elapsed": 0
+    },
+    {
+      "wall": 9001,
+      "tick": 2,
+      "epoch": 2,
+      "elapsed": 0
+    }
+  ]
+}

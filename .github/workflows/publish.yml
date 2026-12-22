@@ -2,7 +2,7 @@ name: Publish to npm
 
 on:
   push:
-    tags: ['v*']
+    tags: ['v2.*-beta.*']
 
 jobs:
   validation:
@@ -27,35 +27,6 @@ jobs:
           node-version: 24
           registry-url: 'https://registry.npmjs.org'
 
-      - name: Validate release metadata
-        id: release_meta
-        shell: bash
-        env:
-          RELEASE_TAG: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-
-          PACKAGE_VERSION="$(node -p "require('./package.json').version")"
-          EXPECTED_TAG="v${PACKAGE_VERSION}"
-
-          if [[ "$RELEASE_TAG" != "$EXPECTED_TAG" ]]; then
-            echo "::error title=Release tag mismatch::Expected $EXPECTED_TAG from package.json, received $RELEASE_TAG"
-            exit 1
-          fi
-
-          if [[ "$PACKAGE_VERSION" == *-* ]]; then
-            NPM_TAG="beta"
-            PRERELEASE="true"
-          else
-            NPM_TAG="latest"
-            PRERELEASE="false"
-          fi
-
-          echo "version=$PACKAGE_VERSION" >> "$GITHUB_OUTPUT"
-          echo "npm_tag=$NPM_TAG" >> "$GITHUB_OUTPUT"
-          echo "prerelease=$PRERELEASE" >> "$GITHUB_OUTPUT"
-          echo "Validated $RELEASE_TAG: npm dist-tag=$NPM_TAG, prerelease=$PRERELEASE"
-
       - name: Download the exact candidate that passed all release gates
         uses: actions/download-artifact@v4
         with:
@@ -67,11 +38,17 @@ jobs:
           CANDIDATE_SHA256: ${{ needs.validation.outputs.sha256 }}
         run: node scripts/release-candidate.mjs verify
 
+      - name: Require the approved tag, repository and live branch tip
+        id: check
+        env:
+          CANDIDATE_SHA256: ${{ needs.validation.outputs.sha256 }}
+        run: node scripts/release-policy.mjs
+
       - name: Publish to npm
-        run: npm publish ./.release-candidate/package.tgz --provenance --access public --tag ${{ steps.release_meta.outputs.npm_tag }}
+        run: npm publish ./.release-candidate/package.tgz --ignore-scripts --provenance --access public --tag "${{ steps.check.outputs.channel }}"
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
-          prerelease: ${{ steps.release_meta.outputs.prerelease == 'true' }}
+          prerelease: true

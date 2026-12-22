@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { instrumentFetch, _resetFetchInstrumentation } from '../../src/instrumentation/fetch';
 import { instrumentXHR, _resetXHRInstrumentation } from '../../src/instrumentation/xhr';
 import { instrumentMiniAppRequest } from '../../src/instrumentation/miniapp-request';
+import { ObservationSession } from '../../src/observation/session';
 import type { InstrumentOptions, NetworkEvent } from '../../src/instrumentation/types';
 
 const url = 'https://example.invalid/resource';
@@ -615,4 +616,157 @@ it.each([true, false])('releases pending XHR observers when the remaining subscr
     off();
     end();
   }
+});
+
+describe.each(['fetch', 'xhr', 'request'])('%s dispatch context', kind => {
+  it.each(['navigate', 'revoke', 'switch'])('pins identity and applies %s at completion', async change => {
+    const { api, task, XHR, finish } = host();
+    const grant = { mode: 'send', policyVersion: 'p1' } as const;
+    const session = new ObservationSession({ scope: 'sample', identityEpoch: 1, grant });
+    const initial = session.startView('route')!;
+    const action = session.startAction('open')!;
+    const seen: NetworkEvent[] = [];
+    const other: NetworkEvent[] = [];
+    function attach(events: NetworkEvent[], options: InstrumentOptions) {
+      const notify = (event: NetworkEvent) => { events.push(event); };
+      return kind === 'fetch' ? instrumentFetch(notify, options)
+        : kind === 'xhr' ? instrumentXHR(notify, options)
+          : instrumentMiniAppRequest(api, notify, options);
+    }
+    const remove = [
+      attach(seen, { ...policy(true), startObservation: action.request }),
+      attach(other, policy(false)),
+    ];
+    try {
+      let pending: Promise<Response> | undefined;
+      if (kind === 'fetch') pending = window.fetch(url, { method: 'POST', body: input });
+      else if (kind === 'xhr') {
+        const xhr = new XHR();
+        xhr.open('POST', url);
+        xhr.send(input);
+      } else expect(api.request({ url, data: input })).toBe(task);
+      if (change === 'switch') { session.changeIdentity(2); session.authorize(grant); }
+      if (change === 'revoke') session.revoke();
+      const current = session.startView('route');
+      finish();
+      if (pending) expect((await pending).status).toBe(200);
+      await vi.waitFor(() => expect(other).toHaveLength(1));
+      expect(other[0]).not.toHaveProperty('link');
+      if (change === 'navigate') {
+        expect(seen).toHaveLength(1);
+        expect(seen[0].link).toMatchObject({ viewId: initial.link.viewId, identityEpoch: 1,
+          observedViewId: current!.link.viewId, actionId: action.link.actionId, resourceId: expect.any(String) });
+        expect(seen[0].requestBody).toBeUndefined();
+        expect(seen[0].responseBody).toBeUndefined();
+      } else expect(seen).toEqual([]);
+    } finally { remove.forEach(off => off()); }
+  });
+});
+
+
+it('checks the request grant before inspecting a late response', async () => {
+  host();
+  const s = new ObservationSession({ scope: 'demo', identityEpoch: 1,
+    grant: { mode: 'send', policyVersion: 'p1', bodies: true } });
+  const status = vi.fn(() => 200);
+  const clone = vi.fn();
+  const original = Object.defineProperty(new Response('business'), 'status', { get: status });
+  Object.defineProperty(original, 'clone', { value: clone });
+  const raw = window.fetch = async () => original;
+  const notify = vi.fn();
+  const off = instrumentFetch(notify, { ...policy(true), startObservation: s.startResource });
+  try {
+    expect(window.fetch).not.toBe(raw);
+    const pending = window.fetch(url);
+    s.revoke();
+    expect(await pending).toBe(original);
+    expect(await original.text()).toBe('business');
+    expect(status).not.toHaveBeenCalled();
+    expect(clone).not.toHaveBeenCalled();
+    expect(notify).not.toHaveBeenCalled();
+  } finally { off(); }
+});
+
+it.each(['xhr', 'request'])('leaves %s metadata untouched after revocation', kind => {
+  const { XHR, finish } = host();
+  const session = new ObservationSession({ scope: 'demo', identityEpoch: 1,
+    grant: { mode: 'send', policyVersion: 'p1', bodies: true } });
+  const options = { ...policy(true), startObservation: session.startResource };
+  const notify = vi.fn(), business = vi.fn(), inspected = vi.fn(() => 200);
+  if (kind === 'xhr') {
+    const raw = XHR.prototype.send;
+    const off = instrumentXHR(notify, options);
+    try {
+      expect(XHR.prototype.send).not.toBe(raw);
+      const xhr = new XHR();
+      Object.defineProperty(xhr, 'status', { get: inspected });
+      xhr.addEventListener('loadend', business);
+      xhr.open('GET', url);
+      xhr.send();
+      session.revoke();
+      finish();
+    } finally { off(); }
+  } else {
+    let complete!: Function;
+    const api = { request(o: Record<string, unknown>) { complete = o.success as Function; } };
+    const raw = api.request;
+    const off = instrumentMiniAppRequest(api, notify, options);
+    try {
+      expect(api.request).not.toBe(raw);
+      api.request({ url, success: business });
+      session.revoke();
+      complete(new Proxy({ statusCode: 200 }, {
+        getOwnPropertyDescriptor(t, p) { inspected(); return Reflect.getOwnPropertyDescriptor(t, p); },
+      }));
+    } finally { off(); }
+  }
+  expect(business).toHaveBeenCalledTimes(1);
+  expect(inspected).not.toHaveBeenCalled();
+  expect(notify).not.toHaveBeenCalled();
+});
+
+it('preserves a late fetch failure without inspecting the rejection after logout', async () => {
+  host();
+  const inspected = vi.fn(() => 'PRIVATE');
+  const reason = Object.defineProperty({}, 'message', { get: inspected });
+  const raw = window.fetch = async () => { throw reason; };
+  const session = new ObservationSession({ scope: 'demo', identityEpoch: 1,
+    grant: { mode: 'send', policyVersion: 'p1' } });
+  const notify = vi.fn();
+  const off = instrumentFetch(notify, { ...policy(false), startObservation: session.startResource });
+  try {
+    expect(window.fetch).not.toBe(raw);
+    const result = window.fetch(url).then(() => false, e => e === reason);
+    session.changeIdentity(2);
+    expect(await result).toBe(true);
+    expect(inspected).not.toHaveBeenCalled();
+    expect(notify).not.toHaveBeenCalled();
+  } finally { off(); }
+});
+
+it('does not inspect an outstanding reader result after its last grant was withdrawn', async () => {
+  host();
+  const s = new ObservationSession({ scope: 'demo', identityEpoch: 1,
+    grant: { mode: 'send', policyVersion: 'p', bodies: true } });
+  const value = vi.fn(() => new Uint8Array([1]));
+  const cancel = vi.fn(async () => {});
+  let finish!: (v: unknown) => void;
+  const read = vi.fn(() => new Promise(resolve => { finish = resolve; }));
+  const response = Response.json({ ok: true });
+  Object.defineProperty(response, 'clone', { value: () => ({
+    headers: response.headers, body: { getReader: () => ({ read, cancel, releaseLock() {} }) },
+  }) });
+  const raw = window.fetch = async () => response;
+  const notify = vi.fn();
+  const off = instrumentFetch(notify, { ...policy(true), startObservation: s.startResource });
+  try {
+    expect(window.fetch).not.toBe(raw);
+    expect(await window.fetch(url)).toBe(response);
+    await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(1));
+    s.revoke();
+    finish(Object.defineProperty({ done: false }, 'value', { get: value }));
+    await vi.waitFor(() => expect(cancel).toHaveBeenCalled());
+    expect(value).not.toHaveBeenCalled();
+    expect(notify).not.toHaveBeenCalled();
+  } finally { off(); }
 });

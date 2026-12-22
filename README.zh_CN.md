@@ -15,6 +15,8 @@
   <a href="./README.md">English</a> | <b>中文</b>
 </p>
 
+> **3.x 开发中，尚未发布。** 现有 2.x 用法继续保留。参见[可选观察 API 与可运行示例](#observation)。
+
 ---
 
 ## 它做什么
@@ -611,3 +613,47 @@ App({
 ---
 
 > 本项目使用 AI 辅助开发。
+
+<a id="observation"></a>
+
+## 可选观察入口（3.0.0-beta.1）
+
+`aemeath-js/observation` 可独立使用。无授权默认关闭，local 允许手动计时，send 允许将快照交给显式接入的日志与请求插件。旧日志配置继续独立生效。
+
+在 3.x 源码根目录安装依赖后运行 `npm run example:observation`。它会构建本库并执行 `examples/observation.mjs`，只用本地模拟数据。`npm run verify` 还会从打包文件读取两种语言的示例，分别按 ESM 和 CommonJS 编译并执行。
+
+**从 2.x 接入。** 继续使用现有的 `initAemeath` 或 `AemeathLogger`。接入已有实例时只注册一次 `ObservationPlugin`，保留原上传配置。示例中的 logger 仅演示本地记录，接入现有实例时由应用负责它的销毁。已有 `context.link` 会保留。示例还演示同一动作的两次请求、跨页完成、回执重试和切换身份。
+
+<!-- observation-example -->
+```ts
+import { AemeathLogger } from 'aemeath-js'
+import { ObservationSession, ObservationPlugin } from 'aemeath-js/observation'
+
+export function observe() {
+  const logger = new AemeathLogger({ enableConsole: false })
+  const session = new ObservationSession({
+    scope: 'demo', identityEpoch: 1, grant: { mode: 'send', policyVersion: 'p1' },
+    automaticActions: ['play'], idleTimeoutMs: 1800000,
+    budget: { samplesPerMinute: 300, resourcesPerMinute: 600, logsPerMinute: 500, sessionBytes: 4194304 }
+  })
+  try {
+    logger.use(new ObservationPlugin(session.forLog))
+    const view = session.startView('player')
+    logger.info('ready')
+    const play = session.startAction('play')
+    const request = play?.request() // 仅标记派发，不发出网络请求
+    const link = request?.completion() // 真实接入时，在请求结束后读取
+    const result = play?.end('success')
+    return { link, result, summary: view?.end()?.view }
+  } finally {
+    logger.destroy()
+    session.destroy()
+  }
+}
+```
+
+- ID 使用 1–128 位不含身份信息的 ASCII 标识。观察结果允许为空。宿主适配器用 `autoAction(name, source)` 传入白名单动作，与手动动作共享同一个事件对象时去重。`startDuration` 单独计时。`lastView()` 仅保留上个关闭窗口，迟到结果不修改已关闭统计。
+- 将 `startObservation: session.startResource` 交给单个 NetworkPlugin。正文还需显式 bodies 和原网络开关许可。预算 budget 的 samplesPerMinute、resourcesPerMinute、logsPerMinute 和 sessionBytes 只约束新观察元数据与预留结果，业务数据仍需单独限流。查看 `status().budget`。
+- 需关联启动错误时，在错误发生前调用 `const detach = session.attachEarly()`，保留至日志初始化完成后调用 `detach()`。仅支持配套脚本，未关联的历史错误和独立兜底报文不补写关联。
+- 暂停使旧句柄失效。切换账号使用 `changeIdentity(递增代次)` 并重新授权。撤权停止新增观察，已交付及历史持久化数据需另行清理。
+- `eventTransport(post)` 每次只执行一次尝试。回执须以自有数据属性提供 status 与 body，匹配版本 1、batchId、单项 logId 和持久标记。重复项还须同文，末片须确认整组。由原上传队列统一重试。 可选回执字段也要符合协议。重试延迟须为非负安全整数，回执字段非法时保留重试机会。

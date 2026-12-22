@@ -1,0 +1,60 @@
+// Run from the source checkout with npm run example:observation.
+// 在源码目录运行 npm run example:observation。所有回执均在内存模拟。
+import assert from 'node:assert/strict';
+import { AemeathLogger, LogLevelEnum } from 'aemeath-js';
+import { ObservationSession, ObservationPlugin, eventTransport } from 'aemeath-js/observation';
+
+const session = new ObservationSession({ scope: 'demo', identityEpoch: 1, automaticActions: ['play'] });
+const logger = new AemeathLogger({ enableConsole: false });
+const entries = [];
+logger.on('log', entry => { entries.push(entry); });
+logger.use(new ObservationPlugin(session.forLog));
+try {
+  // Existing logging and caller context survive without observation permission.
+  logger.info('before');
+  assert.equal(entries[0].context?.link, undefined);
+  assert.equal(session.startView('player'), undefined);
+  assert.ok(session.authorize({ mode: 'send', policyVersion: 'p1' }));
+  const page = session.startView('player');
+  logger.info('ready');
+  assert.equal(entries[1].context.link.viewId, page.link.viewId);
+  logger.info('application', { context: { link: 'owned' } });
+  assert.equal(entries[2].context.link, 'owned');
+
+  // A UI adapter and the business handler can share the same event.
+  const click = {};
+  const play = session.autoAction('play', click);
+  assert.equal(play, session.startAction('play', click));
+  const first = play.request();
+  const second = play.request();
+  assert.notEqual(first.link.resourceId, second.link.resourceId);
+  assert.equal(first.link.actionId, second.link.actionId);
+  const measurement = play.end('success');
+  assert.equal(play.end('failure'), undefined);
+  assert.ok(session.startDuration('decode').end().sampleId);
+  const next = session.startView('details');
+  const completion = first.completion();
+  assert.equal(completion.viewId, page.link.viewId);
+  assert.equal(completion.observedViewId, next.link.viewId);
+  assert.equal(session.lastView().view.completed, 0);
+
+  // Test doubles only. In production the receiver must confirm a durable write.
+  const log = { requestId: 'attempt1', logId: 'event1', level: LogLevelEnum.INFO,
+    message: 'play', timestamp: Date.now(), context: { link: measurement.link } };
+  const partial = eventTransport(async () => ({ status: 200 }));
+  assert.equal((await partial(log)).shouldRetry, true);
+  const retry = eventTransport(async ({ batchId, events }) => ({
+    status: 200, body: { version: 1, batchId, results: [
+      { logId: events[0].logId, status: 'duplicate', durable: true, sameContent: true },
+    ] },
+  }));
+  assert.equal((await retry({ ...log, requestId: 'attempt2' })).success, true);
+
+  session.changeIdentity(2);
+  assert.equal(second.completion(), undefined);
+  assert.equal(session.forLog(), undefined);
+  console.log('Aemeath OK · consent, caller context, two requests, receipt and account change');
+} finally {
+  logger.destroy();
+  session.destroy();
+}
