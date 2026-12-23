@@ -21,6 +21,15 @@ try {
   copyFileSync('examples/observation.mjs', join(cwd, 'example.mjs'));
   execFileSync(process.execPath, ['example.mjs'], { cwd, stdio: 'inherit' });
 
+  copyFileSync('examples/diagnostics.mjs', join(cwd, 'diagnostics.mjs'));
+  execFileSync(process.execPath, ['diagnostics.mjs'], { cwd, stdio: 'inherit' });
+  const { runInNewContext } = await import('node:vm');
+  const context = { window: { addEventListener() {} }, document: { getElementById: () => report } };
+  const report = {};
+  const bundle = readFileSync(join(pkg, 'dist/aemeath-js.global.js'), 'utf8');
+  context.window.AemeathJs = runInNewContext(bundle + '\n;AemeathJs', context);
+  runInNewContext(readFileSync('examples/diagnostics.html', 'utf8').split('<script>')[1].split('</script>')[0], context);
+  assert.equal(JSON.parse(report.textContent).state, 'local');
   const sources = [];
   for (const suffix of ['', '.zh_CN']) {
     const doc = 'README' + suffix;

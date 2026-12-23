@@ -6,6 +6,7 @@ export default defineConfig([
     entry: {
       index: 'src/index.ts',
       observation: 'src/observation/index.ts',
+      diagnostics: 'src/observation/miniDiagnostics.ts',
       'payload-codec': 'src/payload-codec/index.ts',
       'plugins/PayloadCodecPlugin': 'src/plugins/PayloadCodecPlugin.ts',
       'core/Logger': 'src/core/Logger.ts',
@@ -107,6 +108,7 @@ export default defineConfig([
   {
     entry: {
       index: 'src/miniprogram.ts',
+      diagnostics: 'src/observation/miniDiagnostics.ts',
     },
     format: ['cjs'],
     dts: false,

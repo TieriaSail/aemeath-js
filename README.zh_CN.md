@@ -657,3 +657,22 @@ export function observe() {
 - 需关联启动错误时，在错误发生前调用 `const detach = session.attachEarly()`，保留至日志初始化完成后调用 `detach()`。仅支持配套脚本，未关联的历史错误和独立兜底报文不补写关联。
 - 暂停使旧句柄失效。切换账号使用 `changeIdentity(递增代次)` 并重新授权。撤权停止新增观察，已交付及历史持久化数据需另行清理。
 - `eventTransport(post)` 每次只执行一次尝试。回执须以自有数据属性提供 status 与 body，匹配版本 1、batchId、单项 logId 和持久标记。重复项还须同文，末片须确认整组。由原上传队列统一重试。 可选回执字段也要符合协议。重试延迟须为非负安全整数，回执字段非法时保留重试机会。
+
+## 3.x 第二期 · 单库诊断
+
+在已构建的源码目录打开 `examples/diagnostics.html`，或运行 `node examples/diagnostics.mjs`。无构建页面引入 `dist/aemeath-js.global.js` 后调用 `AemeathJs.startWebDiagnostics`。npm 使用下列入口。
+
+```js
+import { startWebDiagnostics } from 'aemeath-js/observation';
+const d = startWebDiagnostics({ mode: 'local', scope: 'demo', identityEpoch: 1,
+  policyVersion: 'v1', performance: true, allowExport: true });
+d.route(); // 路由提交后调用。popstate 和 BFCache 恢复已监听，勿重复上报
+const file = d.exportJSON();
+d.stop(); // 撤权、切换身份或卸载
+```
+
+微信开发者工具使用独立的 `diagnostics.js`，保留原有小程序入口。页面初始化时将同一配置、`wx`、页面实例和该实例的数字 pageId 传给 `require('aemeath-js/diagnostics').startMiniDiagnostics(options, wx, page, pageId)`。已有更新监听者在回调中调用 `d.update(page, result)`，卸载时 `d.stop()`。详见仓库 `examples/miniapp-timing.md`。
+
+- `mode: 'off'` 不安装监听器。`local` 只在内存记录。`send` 需要显式提供 `post(batch)`，仅 `await d.send()` 发出一次诊断，返回值以逐项持久回执为准。并发调用不重复发送，失败需按服务端等待时间手动重试，停止会清空内存，不能撤回已发送的请求。`performance` 和 `allowExport` 分别授权。`sampleRate` 范围为 0 至 1。
+- `diagnosticState(handle)` 可区分未加载 `not-loaded`、配置错误 `invalid`、关闭 `off`、撤权 `forbidden`、未采样 `not-sampled`、本地 `local`、待发送 `ready`、待确认 `queued`、已收件但索引未知 `unindexed` 和拒绝 `rejected`。`capabilities()` 报告观察能力。`exportJSON()` 返回独立 JSON 字符串，未授权时返回 `undefined`。
+- 算法 1 最多保存 128 个数值点并报告溢出。首载记录 TTFB、FCP 与 LCP 候选值。各访问单独记录 CLS 最大窗口、长任务和资源耗时。INP 是对最多 200 个可见交互 ID 的延迟估计，不能代替完整的线上 Web Vitals 统计。`resolveFrame(frame, map)` 只在 release 和 asset 都相同时调用宿主的 `lookup(line, column)`，行从 1 起，列从 0 起。不会下载 Source Map 或采集栈文本。

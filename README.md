@@ -685,3 +685,22 @@ export function observe() {
   true, duplicates require sameContent true, final fragments require completedGroup.
   Only the upload queue retries. Do not treat an HTTP 200 alone as delivery.
   Optional receipt fields must also be valid. Use nonnegative safe integers for retry delays. Malformed receipts leave the item eligible for retry.
+
+## 3.x phase two · standalone diagnostics
+
+Open `examples/diagnostics.html` after building or run `node examples/diagnostics.mjs`. A plain script can load `dist/aemeath-js.global.js` and call `AemeathJs.startWebDiagnostics`. For npm use the following entry.
+
+```js
+import { startWebDiagnostics } from 'aemeath-js/observation';
+const d = startWebDiagnostics({ mode: 'local', scope: 'demo', identityEpoch: 1,
+  policyVersion: 'v1', performance: true, allowExport: true });
+d.route(); // after router commit, skip popstate and BFCache restores handled automatically
+const file = d.exportJSON();
+d.stop(); // revoke, sign out or unmount
+```
+
+For WeChat, use the independent companion `require('aemeath-js/diagnostics').startMiniDiagnostics(options, wx, page, pageId)` once per page instance. Forward existing update callbacks via `d.update(page, result)`. Stop on unload. See `examples/miniapp-timing.md` in the repository.
+
+- `off` installs nothing. `local` keeps data in memory. `send` requires `post(batch)` and an explicit `await d.send()` for each attempt. Concurrent calls share one pending event. Retry manually after any specified delay. Stopping clears memory and cannot undo a request already sent. Grant performance and JSON export separately. Set `sampleRate` between 0 and 1.
+- `diagnosticState(handle)` reports `not-loaded`, `invalid`, `off`, `forbidden` after revocation, `not-sampled`, `local`, `ready`, `queued`, `unindexed` for durable receipt with unknown search visibility, or `rejected`. Inspect `capabilities()` and save `exportJSON()` only when authorized.
+- Algorithm 1 retains 128 numeric points and counts overflow. Initial navigation collects TTFB, FCP and LCP candidates. Per-visit data includes peak CLS windows, long tasks, resource timings and a partial INP estimate based on at most 200 observed interaction IDs. For source maps, `resolveFrame(frame, map)` calls your local `lookup(line, column)` only for exact release and asset matches. Use one-based lines and zero-based columns. The SDK downloads no maps and collects no stack text here.

@@ -1,0 +1,121 @@
+import { LogLevel } from '../types';
+import { generateId } from '../utils/generateId';
+import { validId } from './link';
+import { eventTransport, type EventBatch, type EventResponse } from './receipt';
+import { ObservationSession } from './session';
+
+export type DiagnosticOptions = { mode: 'off' } | {
+  mode: 'local' | 'send';
+  scope: string;
+  identityEpoch: number;
+  policyVersion: string;
+  performance?: boolean;
+  allowExport?: boolean;
+  sampleRate?: number;
+  post?: (batch: EventBatch) => Promise<EventResponse>;
+};
+type State = 'off' | 'invalid' | 'forbidden' | 'not-sampled' | 'local' |
+  'queued' | 'unindexed' | 'rejected' | 'ready' | 'not-loaded';
+type Kind = 'initial' | 'route' | 'restore' | 'miniapp';
+type Point = { visit: Kind; metric: string; value: number; view: number };
+
+export function diagnosticState(handle?: { status(): { state: State } }): State {
+  return handle?.status().state ?? 'not-loaded';
+}
+
+export function diagnostics(options: DiagnosticOptions) {
+  const points: Point[] = [];
+  let state: State = 'invalid';
+  let session: ObservationSession | undefined;
+  let visit: Kind = 'initial', view = 0, dropped = 0;
+  let collect = false, allowExport = false;
+  let transport: ReturnType<typeof eventTransport> | undefined;
+  let pending: Parameters<ReturnType<typeof eventTransport>>[0] | undefined;
+  let running = false, retryAt = 0;
+  const cleanup: (() => void)[] = [];
+  const stop = () => {
+    collect = allowExport = false;
+    session?.destroy();
+    session = transport = pending = undefined;
+    points.length = dropped = view = 0;
+    state = 'forbidden';
+    for (const release of cleanup.splice(0)) {
+      try { release(); } catch { /* a detached host may already be gone */ }
+    }
+  };
+  try {
+    const data = Object.getOwnPropertyDescriptors(options);
+    const get = (key: string) => Object.getOwnPropertyDescriptor(data, key)?.value?.value;
+    const mode = get('mode');
+    if (mode === 'off') state = 'off';
+    else if ((mode === 'local' || mode === 'send') &&
+        ['performance','allowExport'].every(k => !(k in data) || typeof get(k) === 'boolean') &&
+        (!('sampleRate' in data) || typeof get('sampleRate') === 'number') &&
+        (mode === 'local' || typeof get('post') === 'function')) {
+      const current = new ObservationSession({ scope: get('scope'), identityEpoch: get('identityEpoch'),
+        sampleRate: get('sampleRate') });
+      if (current.authorize({ mode, policyVersion: get('policyVersion') })) {
+        session = current;
+        if (!current.status().sampled) state = 'not-sampled';
+        else {
+          allowExport = get('allowExport') === true;
+          collect = get('performance') === true;
+          if (mode === 'send') transport = eventTransport(get('post'));
+          state = mode === 'send' ? 'ready' : 'local';
+        }
+      }
+    }
+  } catch { state = 'invalid'; }
+
+  const live = () => collect && !!session;
+  function open(next: Kind) {
+    if (!live()) return;
+    try {
+      if (!session?.startView(next) || !live()) return;
+      visit = next;
+      view++;
+    } catch { stop(); }
+  }
+  function record(metric: string, value: number) {
+    if (!live() || !view || !Number.isFinite(value) || value < 0 || value > Number.MAX_SAFE_INTEGER) return;
+    if (points.length === 128) { dropped++; return; }
+    points.push({ metric, value, visit, view });
+  }
+  const status = () => ({ version: 1 as const, state, performance: live(), count: points.length, dropped });
+  // Only submit one fixed diagnostic event at a time. Durable receipt != search visibility.
+  async function send() {
+    if (!transport || running || !session) return status();
+    running = true;
+    try {
+      if (retryAt && Date.now() < retryAt) return status();
+      if (!pending) {
+        const link = session.forLog();
+        if (!link) return status();
+        const logId = generateId();
+        if (!validId(logId) || !transport) return status();
+        pending = { logId, level: LogLevel.INFO, timestamp: link.occurredAtMs,
+          message: 'aemeath.diagnostic.v1', context: { link, metrics: points.map(p => ({ ...p })) } };
+      }
+      const requestId = generateId();
+      if (!transport || !pending) return status();
+      state = 'queued';
+      // The adapter receives a fresh, disposable copy on every attempt.
+      const attempt = JSON.parse(JSON.stringify({ ...pending, requestId }));
+      if (!transport || !session) return status();
+      const result = await transport(attempt);
+      if (session) retryAt = result.retryAfterMs ? Date.now() + result.retryAfterMs : 0;
+      if (session && (result.success || result.shouldRetry === false)) {
+        state = result.success ? 'unindexed' : 'rejected';
+        pending = undefined;
+      }
+    } catch { /* retain original pending item for an explicit retry */ }
+    finally { running = false; }
+    return status();
+  }
+  const api = {
+    status, send, stop,
+    exportJSON: () => allowExport ? JSON.stringify({ sdk: 'aemeath', algorithm: 1, ...status(), points }) : undefined,
+    snapshot: () => session?.snapshot(),
+  };
+  return { api, open, live, record, cleanup };
+}

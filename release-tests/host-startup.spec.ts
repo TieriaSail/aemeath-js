@@ -104,6 +104,35 @@ test('packed observation preserves native calls and offline ownership across tab
     await route.fulfill({ contentType: 'application/javascript', body: readFileSync(path) });
   });
   await open(page);
+  await page.evaluate(async () => {
+    const path = '/candidate/dist/observation.js';
+    const { startWebDiagnostics } = await import(path);
+    const before = [history.pushState, window.fetch, window.PerformanceObserver];
+    const run = () => {
+      const input = document.createElement('button');
+      let calls = 0;
+      input.addEventListener('click', function () { if (this === input) calls++; });
+      input.click();
+      return calls;
+    };
+    const native = run();
+    const handle = startWebDiagnostics({ mode:'local', scope:'demo', policyVersion:'v1',
+      identityEpoch:1, performance:true, allowExport:true });
+    try {
+      if (!native || run() !== native || !handle.capabilities().includes('resource'))
+        throw Error('Missing resource observer or altered host callback');
+      handle.route();
+      await fetch('/business-api');
+      for (let i = 0; i < 60; i++) {
+        const report = JSON.parse(handle.exportJSON());
+        if (report.points.some((p: { metric: string; visit: string }) => p.metric === 'resourceMs' && p.visit === 'route')) break;
+        await new Promise(resolve => setTimeout(resolve, 25));
+        if (i === 59) throw Error('Missing resource measurement');
+      }
+    } finally { handle.stop(); }
+    if (handle.exportJSON() || history.pushState !== before[0] || window.fetch !== before[1] ||
+        window.PerformanceObserver !== before[2] || run() !== native) throw Error('Host changed after stop');
+  });
   const original = await page.evaluate(async () => {
     const load = (path: string) => import('/candidate/dist/' + path + '.js');
     const { ObservationSession, ObservationPlugin } = await load('observation');

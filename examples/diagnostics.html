@@ -1,0 +1,12 @@
+<!doctype html>
+<html lang="zh"><meta charset="utf-8"><title>Aemeath · Local</title>
+<pre id="report">not-loaded</pre>
+<script src="../dist/aemeath-js.global.js"></script>
+<script>
+  if (window.AemeathJs?.startWebDiagnostics) {
+    const local = AemeathJs.startWebDiagnostics({ mode: 'local', scope: 'demo', identityEpoch: 1,
+      policyVersion: 'p1', performance: true, allowExport: true });
+    document.getElementById('report').textContent = local.exportJSON();
+    window.addEventListener('pagehide', () => local.stop(), { once: true });
+  }
+</script></html>

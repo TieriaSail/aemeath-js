@@ -39,6 +39,10 @@
       "import": "./dist/index.js",
       "require": "./dist/index.cjs"
     },
+    "./diagnostics": {
+      "types": "./dist/diagnostics.d.ts",
+      "default": "./dist-miniprogram/diagnostics.js"
+    },
     "./observation": {
       "types": "./dist/observation.d.ts",
       "import": "./dist/observation.js",

@@ -332,3 +332,6 @@ export {
   DeduplicationPlugin,
   SubmissionPlugin,
 };
+
+export { diagnosticState, type DiagnosticOptions } from '../observation/diagnostics';
+export { startWebDiagnostics, resolveFrame } from '../observation/webDiagnostics';
