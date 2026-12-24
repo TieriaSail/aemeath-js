@@ -19,8 +19,6 @@ export function startMiniDiagnostics(options: DiagnosticOptions, wx: WeChat,
   // Descriptors and array-like host objects may synchronously stop this session.
   const field = (o: unknown, key: string) => live() && o && typeof o === 'object'
     ? Object.getOwnPropertyDescriptor(o, key)?.value : undefined;
-  const timing = createMiniAppTimingWindow(page, live);
-  cleanup.push(timing.close);
   const seen = new Set<string>();
   // Match the nth history occurrence only with the nth live occurrence.
   // An identical duration within a single stream is not a duplicate.
@@ -28,9 +26,15 @@ export function startMiniDiagnostics(options: DiagnosticOptions, wx: WeChat,
   cleanup.push(() => { seen.clear(); copies.forEach(map => map.clear()); });
   let history = false, observing = false, invalid = 0;
   const owner = !!page && typeof page === 'object' && Number.isSafeInteger(pageId) && pageId >= 0;
+  let currentPage = owner && live() ? page : undefined;
+  let timing = currentPage && createMiniAppTimingWindow(currentPage, live);
+  cleanup.push(() => {
+    timing?.close();
+    timing = currentPage = undefined;
+  });
   function capture(key: string, entry: object) {
-    if (seen.has(key) || !live()) return;
-    const next = timing.accept(page, seen.size, entry);
+    if (!currentPage || !timing || seen.has(key) || !live()) return;
+    const next = timing.accept(currentPage, seen.size, entry);
     if (!next) { invalid++; return; }
     seen.add(key);
     if (next.phase === 'update') {
@@ -92,7 +96,7 @@ export function startMiniDiagnostics(options: DiagnosticOptions, wx: WeChat,
     capabilities: () => ({ owner, history, observing: live() && observing, invalid, updates: 'forward-only' as const }),
     // The app owns the exclusive listener. No probe, replacement or restoration.
     update(instance: object, data: unknown) {
-      if (!live() || !owner || instance !== page) return;
+      if (!live() || !currentPage || instance !== currentPage) return;
       try {
         const id = field(data, 'updateProcessId');
         if (!live()) return;

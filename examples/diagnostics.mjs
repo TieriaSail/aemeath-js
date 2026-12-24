@@ -31,3 +31,17 @@ visits.route();
 deliver(20);
 assert.deepEqual(JSON.parse(visits.exportJSON()).points.map(p => p.value), [20]);
 visits.stop();
+
+// A busy service can ask the caller to wait. A second call during the wait
+// keeps the pending event without contacting the transport again.
+let attempts = 0;
+const remote = startWebDiagnostics({ ...options, mode: 'send', performance: false,
+  post: async () => {
+    attempts++;
+    return { status: 503, retryAfterMs: 60000 };
+  } });
+assert.equal((await remote.send()).state, 'queued');
+await remote.send();
+assert.equal(attempts, 1);
+remote.stop();
+assert.equal((await remote.send()).state, 'forbidden');

@@ -13,8 +13,13 @@ export interface EventResponse {
   body?: unknown;
 }
 
-function retry(delay?: number): UploadResult {
-  return Number.isSafeInteger(delay) && delay! >= 0
+function delayMs(value: unknown): number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : -1;
+}
+
+function retry(response?: unknown, item?: unknown): UploadResult {
+  const delay = Math.max(delayMs(response), delayMs(item));
+  return delay >= 0
     ? { success: false, shouldRetry: true, retryReason: 'rate-limit', retryAfterMs: delay }
     : { success: false, shouldRetry: true, retryReason: 'unknown' };
 }
@@ -46,6 +51,7 @@ function validReceiptFields(item: object): boolean {
 /** One physical attempt, never a retry loop. UploadPlugin owns the retry budget. */
 export function eventTransport(post: (batch: EventBatch) => Promise<EventResponse>): UploadCallback {
   return async log => {
+    let wait: unknown;
     try {
       const { requestId: batchId, logId } = log;
       if (!validId(batchId) || !validId(logId)) {
@@ -64,31 +70,30 @@ export function eventTransport(post: (batch: EventBatch) => Promise<EventRespons
       const reply = await post({ version: 1, batchId, events: [log] });
       if (Array.isArray(reply)) return retry();
       const code = field(reply, 'status');
-      const wait = field(reply, 'retryAfterMs');
-      if (code === 429) return retry(typeof wait === 'number' ? wait : undefined);
-      if (typeof code !== 'number' || !Number.isInteger(code) || code < 200 || code >= 300) return retry();
+      if (typeof code !== 'number' || !Number.isInteger(code) || code < 100 || code > 599) return retry();
+      // A response-wide delay survives an incomplete or unrelated item receipt.
+      wait = field(reply, 'retryAfterMs');
+      if (code < 200 || code >= 300) return retry(wait);
       const body = field(reply, 'body');
-      if (Array.isArray(body)) return retry();
+      if (Array.isArray(body)) return retry(wait);
       const results = field(body, 'results');
       if (field(body, 'version') !== 1 || field(body, 'batchId') !== batchId ||
-          !Array.isArray(results) || results.length !== 1) return retry();
+          !Array.isArray(results) || results.length !== 1) return retry(wait);
       const receipt = field(results, '0');
       if (!receipt || typeof receipt !== 'object' || Array.isArray(receipt) ||
-          field(receipt, 'logId') !== logId || !validReceiptFields(receipt)) return retry();
+          field(receipt, 'logId') !== logId || !validReceiptFields(receipt)) return retry(wait);
       const group = field(receipt, 'completedGroup');
-      if (group !== undefined && group !== finalGroup) return retry();
+      if (group !== undefined && group !== finalGroup) return retry(wait);
       const status = field(receipt, 'status');
       if (status === 'rejected' || status === 'conflict') {
         return { success: false, shouldRetry: false, retryReason: 'payload', error: status };
       }
-      if (field(receipt, 'durable') !== true || (status !== 'accepted' &&
+      if (group !== finalGroup || field(receipt, 'durable') !== true || (status !== 'accepted' &&
           !(status === 'duplicate' && field(receipt, 'sameContent') === true))) {
-        const delay = field(receipt, 'retryAfterMs');
-        return retry(typeof delay === 'number' ? delay : undefined);
+        return retry(wait, field(receipt, 'retryAfterMs'));
       }
       if (!finalGroup) return { success: true };
-      if (group !== finalGroup) return retry();
       return { success: true, completedGroup: finalGroup };
-    } catch { return retry(); }
+    } catch { return retry(wait); }
   };
 }

@@ -31,7 +31,16 @@ export function diagnostics(options: DiagnosticOptions) {
   let collect = false, allowExport = false;
   let transport: ReturnType<typeof eventTransport> | undefined;
   let pending: Parameters<ReturnType<typeof eventTransport>>[0] | undefined;
-  let running = false, retryAt = 0;
+  let running = false, retryDelay = 0;
+  let retryStart: number | undefined;
+  let cancelWait: (() => void) | undefined;
+  function nowMs(): number | undefined {
+    try {
+      const now = Date.now();
+      if (Number.isSafeInteger(now) && now >= 0) return now;
+    } catch { /* wait for a usable clock */ }
+    return undefined;
+  }
   const cleanup: (() => void)[] = [];
   const stop = () => {
     collect = allowExport = false;
@@ -39,6 +48,9 @@ export function diagnostics(options: DiagnosticOptions) {
     session = transport = pending = undefined;
     points.length = dropped = view = 0;
     state = 'forbidden';
+    cancelWait?.();
+    cancelWait = retryStart = undefined;
+    retryDelay = 0;
     for (const release of cleanup.splice(0)) {
       try { release(); } catch { /* a detached host may already be gone */ }
     }
@@ -88,7 +100,14 @@ export function diagnostics(options: DiagnosticOptions) {
     if (!transport || running || !session) return status();
     running = true;
     try {
-      if (retryAt && Date.now() < retryAt) return status();
+      if (retryDelay > 0) {
+        const now = nowMs();
+        if (now === undefined || !session) return status();
+        // Never compare deadlines across a reset or release a retry early.
+        if (retryStart === undefined || now < retryStart) retryStart = now;
+        if (now - retryStart < retryDelay) return status();
+        retryDelay = 0;
+      }
       if (!pending) {
         const link = session.forLog();
         if (!link) return status();
@@ -103,14 +122,21 @@ export function diagnostics(options: DiagnosticOptions) {
       // The adapter receives a fresh, disposable copy on every attempt.
       const attempt = JSON.parse(JSON.stringify({ ...pending, requestId }));
       if (!transport || !session) return status();
-      const result = await transport(attempt);
-      if (session) retryAt = result.retryAfterMs ? Date.now() + result.retryAfterMs : 0;
-      if (session && (result.success || result.shouldRetry === false)) {
+      // Install the local cancellation before post(), which can itself call stop().
+      const stopped = new Promise<undefined>(resolve => { cancelWait = () => resolve(undefined); });
+      const result = await Promise.race([transport(attempt), stopped]);
+      if (!session || !result) return status();
+      if (result.success || result.shouldRetry === false) {
         state = result.success ? 'unindexed' : 'rejected';
         pending = undefined;
+      } else if (result.retryAfterMs) {
+        const start = nowMs();
+        if (!session) return status();
+        retryDelay = result.retryAfterMs;
+        retryStart = start;
       }
     } catch { /* retain original pending item for an explicit retry */ }
-    finally { running = false; }
+    finally { cancelWait = undefined; running = false; }
     return status();
   }
   const api = {

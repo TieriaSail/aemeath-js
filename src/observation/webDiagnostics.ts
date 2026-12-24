@@ -95,6 +95,7 @@ export function startWebDiagnostics(options: DiagnosticOptions, host?: WebHost) 
   }
   let target: WebHost | undefined;
   if (live()) {
+    cleanup.push(() => { target = undefined; interactions.clear(); });
     accepting = open('initial');
     try {
       target = host ?? (typeof window === 'undefined' ? undefined : window);
