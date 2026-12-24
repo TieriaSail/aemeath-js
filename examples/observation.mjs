@@ -50,8 +50,11 @@ try {
   }));
   assert.equal((await retry({ ...log, requestId: 'attempt2' })).success, true);
 
-  const feedback = createFeedbackIndex(session, { allowed:() => true, allowExport:() => true });
+  let exportEnabled = false;
+  const feedback = createFeedbackIndex(session, { allowed:() => true, allowExport:() => exportEnabled });
   assert.ok(feedback.mark('demo-1', completion));
+  assert.equal(feedback.exportJSON(), undefined); // A paused export keeps the current in-memory index.
+  exportEnabled = true;
   assert.equal(JSON.parse(feedback.exportJSON()).points[0].link.viewId, page.link.viewId);
   feedback.dispose();
   assert.ok(session.snapshot());

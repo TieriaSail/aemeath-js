@@ -34,6 +34,9 @@ export class Budget {
   }
 
   take(kind: Detail, tick: number, size: number): boolean {
+    // A restarted host clock must not strand this window at the old uptime.
+    // Keep its usage until a full minute passes on the new clock.
+    if (this.start !== undefined && tick < this.start) this.start = tick;
     if (this.start === undefined || tick - this.start >= 60000) {
       this.start = tick;
       this.used = { samples: 0, resources: 0, logs: 0 };

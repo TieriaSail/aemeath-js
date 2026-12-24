@@ -100,3 +100,52 @@ it.each(['link', 'export'])('rechecks %s permission after a borrowed read', revo
   allowed = exporting = true;
   expect(!!index.exportJSON()).toBe(revoked === 'export');
 });
+
+it.each([true, false])('retires the index when the final export check withdraws access (export %s)', permit => {
+  const { session } = setup();
+  let allowed = true, exports = 0;
+  const release = vi.fn();
+  const index = createFeedbackIndex(session, {
+    allowed: () => allowed,
+    allowExport() {
+      if (++exports === 2) { allowed = false; return permit; }
+      return true;
+    },
+  });
+  expect(index.attach({ version:1, connect:() => release })).toBeTypeOf('function');
+  expect(index.mark('before')).toBe(true);
+  expect(index.exportJSON()).toBeUndefined();
+  expect(release).toHaveBeenCalledTimes(1);
+  allowed = true;
+  expect(index.exportJSON()).toBeUndefined();
+  expect(session.snapshot()).toBeDefined();
+});
+
+it('stops before a borrowed read when the export check withdraws access', () => {
+  const { session } = setup();
+  let allowed = true;
+  const snapshot = vi.fn(session.snapshot);
+  const index = createFeedbackIndex({ snapshot }, {
+    allowed:() => allowed, allowExport() { allowed = false; return true; },
+  });
+  expect(index.exportJSON()).toBeUndefined();
+  expect(snapshot).not.toHaveBeenCalled();
+});
+
+it('releases a peer that withdraws access during connect and ignores its late read', () => {
+  const { session } = setup();
+  let allowed = true, late!: () => LinkV1 | undefined;
+  const release = vi.fn();
+  const index = createFeedbackIndex(session, { ...access, allowed:() => allowed });
+  const detach = index.attach({ version:1, connect(read) {
+    late = read;
+    allowed = false;
+    return release;
+  } });
+  expect(detach).toBeUndefined();
+  expect(release).toHaveBeenCalledTimes(1);
+  allowed = true;
+  expect(late()).toBeUndefined();
+  expect(index.mark('old')).toBe(false);
+  expect(session.snapshot()).toBeDefined();
+});

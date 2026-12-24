@@ -34,13 +34,23 @@ export function createFeedbackIndex(source: { snapshot(): unknown }, access: Fee
     detach?.();
   }
 
+  function granted(): boolean {
+    try {
+      if (!closed && access.allowed() === true) return !closed;
+    } catch { /* a failed permission read ends this lease */ }
+    dispose();
+    return false;
+  }
+
   function current(exporting = false) {
     if (closed || reading) return;
     reading = true;
     function permitted() {
-      if (closed || access.allowed() !== true) { dispose(); return false; }
-      if (closed || (exporting && access.allowExport() !== true)) return false;
-      return !closed;
+      if (!granted()) return false;
+      if (!exporting) return true;
+      const permittedExport = access.allowExport() === true;
+      // Export approval and the lifetime of the underlying link are independent.
+      return granted() && permittedExport;
     }
     try {
       if (!permitted()) return;
@@ -83,6 +93,8 @@ export function createFeedbackIndex(source: { snapshot(): unknown }, access: Fee
           return;
         }
         if (typeof release !== 'function') { disconnect(); return; }
+        // The peer may complete registration after the host withdrew access.
+        if (!granted() || !active) return;
         return disconnect;
       } catch { disconnect(); return; }
     } catch { return; } // The peer may expose a throwing version accessor.

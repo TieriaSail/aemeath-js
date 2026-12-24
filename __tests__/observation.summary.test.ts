@@ -112,3 +112,26 @@ it('invalidates prior handles if the observation clock becomes discontinuous dur
   expect(old.end()).toBeUndefined();
   expect(s.startView('new')?.link.sessionId).not.toBe(old.link.sessionId);
 });
+
+it('recovers minute limits after a clock restart without granting a second burst or resetting session bytes', () => {
+  let tick = 3600000;
+  const session = new ObservationSession({ ...opts, wall:() => tick, monotonic:() => tick,
+    budget:{ samplesPerMinute:1, resourcesPerMinute:1, logsPerMinute:1 } });
+  const first = session.startView('first')!;
+  expect(first).toBeDefined();
+  expect(session.forLog()).toBeDefined();
+  expect(session.startResource()).toBeDefined();
+  const before = session.status().budget;
+  tick = 0;
+  expect(session.forLog()).toBeUndefined();
+  expect(session.startResource()).toBeUndefined();
+  tick = 59999;
+  expect(session.startAction('early')).toBeUndefined();
+  expect(session.status().budget).toEqual(before);
+  tick = 60000;
+  expect(session.forLog()?.sessionId).toBe(first.link.sessionId);
+  expect(session.startResource()).toBeDefined();
+  expect(session.startAction('late')).toBeDefined();
+  expect(session.status().budget.bytes).toBeGreaterThan(before.bytes);
+  expect(session.forLog()).toBeUndefined();
+});

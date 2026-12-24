@@ -723,4 +723,8 @@ index.dispose();
 
 Borrow a granted `ObservationSession` with an active view or a diagnostic instance with `snapshot()`. Check completion before passing it. Omit the origin to mark the current view. Supply a third argument for an explicit recording ID. Use opaque identifiers. The index accepts up to 128 unique points and rejects other sessions. Logging and uploads remain independent.
 
+Keep permission callbacks synchronous and side-effect free. They may run several times. Disabling export alone preserves local points. Losing link permission closes the index and disconnects its peer. Create a new index after restoring access.
+
+If the host clock restarts before the current limit window, the existing usage carries over for another minute on the new clock. The session byte limit still applies.
+
 No platform listeners are installed. End recording intervals before navigation, pause or loss. Export both indexes with separate permissions before detaching. Dispose immediately on withdrawal and discard previous copies. A reference number conveys no read permission. See `examples/observation.mjs` for the single-package example.
