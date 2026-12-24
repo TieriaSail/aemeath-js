@@ -75,6 +75,13 @@ jobs:
         run: node scripts/release-candidate.mjs verify
       - name: Build installed candidate production consumers
         run: node scripts/build-crash-consumers.mjs
+      - name: Check both pinned 2.x archives against this candidate
+        env:
+          CANDIDATE_SHA256: ${{ needs.candidate.outputs.sha256 }}
+        run: |
+          curl --fail --silent --show-error --max-time 60 --retry 2 -o "$RUNNER_TEMP/old-0.tgz" https://registry.npmjs.org/aemeath-js/-/aemeath-js-2.14.0-beta.1.tgz
+          curl --fail --silent --show-error --max-time 60 --retry 2 -o "$RUNNER_TEMP/old-1.tgz" https://registry.npmjs.org/aemeath-js/-/aemeath-js-2.15.0-beta.0.tgz
+          node scripts/verify-upgrade.mjs --prepare-browser "$RUNNER_TEMP/old-0.tgz" "$RUNNER_TEMP/old-1.tgz"
       - name: Install isolated headless browser
         env:
           BROWSER: ${{ matrix.browser }}

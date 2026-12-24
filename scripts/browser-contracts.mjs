@@ -5,6 +5,9 @@ export const browserContracts = [
   { title: 'packed early errors reach the configured pipeline and survive restart', file: 'host-startup.spec.ts' },
   { title: 'packed payload delivery survives IndexedDB restart and rollback', file: 'host-startup.spec.ts' },
   { title: 'packed observation preserves native calls and offline ownership across tabs', file: 'host-startup.spec.ts' },
+  ...['2.14.0-beta.1', '2.15.0-beta.0'].map(version => ({
+    title: 'packed IndexedDB upgrade and rollback: ' + version, file: 'upgrade.spec.ts',
+  })),
   ...['vite', 'webpack', 'rsbuild'].map(builder => ({ title: `crash packed production consumer: ${builder}`, file: 'crash-detection.spec.ts' })),
   ...['crash recovery: visible stale record and hidden suppression',
     'crash delivery: prepared replay keeps identity and retry boundary',

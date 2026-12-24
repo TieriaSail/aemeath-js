@@ -72,6 +72,7 @@ verifyBrowserResults(report, 'chromium');
 const faults = {
   skipped: copy => { copy.suites[0].specs[0].tests[0].results[0].status = 'skipped'; },
   'expected-failure': copy => { copy.suites[0].specs[0].tests[0].expectedStatus = 'failed'; },
+  'missing-upgrade-contract': copy => { copy.suites[0].specs = copy.suites[0].specs.filter(spec => spec.file !== 'release-tests/upgrade.spec.ts'); },
   'missing-crash-contract': copy => { copy.suites[0].specs = copy.suites[0].specs.filter(spec => spec.file !== 'release-tests/crash-detection.spec.ts'); },
   missing: copy => { copy.suites[0].specs.pop(); },
   duplicate: copy => { copy.suites[0].specs[1].title = copy.suites[0].specs[0].title; },
