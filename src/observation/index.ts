@@ -5,3 +5,4 @@ export * from './receipt';
 export { diagnosticState, type DiagnosticOptions } from './diagnostics';
 export * from './webDiagnostics';
 export * from './miniDiagnostics';
+export * from './feedback';

@@ -2,7 +2,7 @@
 // 在源码目录运行 npm run example:observation。所有回执均在内存模拟。
 import assert from 'node:assert/strict';
 import { AemeathLogger, LogLevelEnum } from 'aemeath-js';
-import { ObservationSession, ObservationPlugin, eventTransport } from 'aemeath-js/observation';
+import { createFeedbackIndex, ObservationSession, ObservationPlugin, eventTransport } from 'aemeath-js/observation';
 
 const session = new ObservationSession({ scope: 'demo', identityEpoch: 1, automaticActions: ['play'] });
 const logger = new AemeathLogger({ enableConsole: false });
@@ -50,6 +50,11 @@ try {
   }));
   assert.equal((await retry({ ...log, requestId: 'attempt2' })).success, true);
 
+  const feedback = createFeedbackIndex(session, { allowed:() => true, allowExport:() => true });
+  assert.ok(feedback.mark('demo-1', completion));
+  assert.equal(JSON.parse(feedback.exportJSON()).points[0].link.viewId, page.link.viewId);
+  feedback.dispose();
+  assert.ok(session.snapshot());
   session.changeIdentity(2);
   assert.equal(second.completion(), undefined);
   assert.equal(session.forLog(), undefined);

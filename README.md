@@ -704,3 +704,23 @@ For WeChat, use the independent companion `require('aemeath-js/diagnostics').sta
 - `off` installs nothing. `local` keeps data in memory. `send` requires `post(batch)` and an explicit `await d.send()` for each attempt. Concurrent calls share one pending event. Retry manually after any specified delay. Stopping clears memory and cannot undo a request already sent. Grant performance and JSON export separately. Set `sampleRate` between 0 and 1.
 - `diagnosticState(handle)` reports `not-loaded`, `invalid`, `off`, `forbidden` after revocation, `not-sampled`, `local`, `ready`, `queued`, `unindexed` for durable receipt with unknown search visibility, or `rejected`. Inspect `capabilities()` and save `exportJSON()` only when authorized.
 - Algorithm 1 retains 128 numeric points and counts overflow. Initial navigation collects TTFB, FCP and LCP candidates. Per-visit data includes peak CLS windows, long tasks, resource timings and a partial INP estimate based on at most 200 observed interaction IDs. For source maps, `resolveFrame(frame, map)` calls your local `lookup(line, column)` only for exact release and asset matches. Use one-based lines and zero-based columns. The SDK downloads no maps and collects no stack text here.
+
+## 3.x phase three · feedback index
+
+```js
+import { createFeedbackIndex } from 'aemeath-js/observation';
+const index = createFeedbackIndex(session, {
+  allowed: () => consent.link,
+  allowExport: () => consent.exportFeedback,
+});
+const detach = index.attach(recordingIndex); // optional v1 port
+const origin = request.completion();
+if (origin) index.mark('R1', origin); // origin view, even if completion happened later
+const file = index.exportJSON();
+detach?.();
+index.dispose();
+```
+
+Borrow a granted `ObservationSession` with an active view or a diagnostic instance with `snapshot()`. Check completion before passing it. Omit the origin to mark the current view. Supply a third argument for an explicit recording ID. Use opaque identifiers. The index accepts up to 128 unique points and rejects other sessions. Logging and uploads remain independent.
+
+No platform listeners are installed. End recording intervals before navigation, pause or loss. Export both indexes with separate permissions before detaching. Dispose immediately on withdrawal and discard previous copies. A reference number conveys no read permission. See `examples/observation.mjs` for the single-package example.

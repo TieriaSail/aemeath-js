@@ -676,3 +676,23 @@ d.stop(); // 撤权、切换身份或卸载
 - `mode: 'off'` 不安装监听器。`local` 只在内存记录。`send` 需要显式提供 `post(batch)`，仅 `await d.send()` 发出一次诊断，返回值以逐项持久回执为准。并发调用不重复发送，失败需按服务端等待时间手动重试，停止会清空内存，不能撤回已发送的请求。`performance` 和 `allowExport` 分别授权。`sampleRate` 范围为 0 至 1。
 - `diagnosticState(handle)` 可区分未加载 `not-loaded`、配置错误 `invalid`、关闭 `off`、撤权 `forbidden`、未采样 `not-sampled`、本地 `local`、待发送 `ready`、待确认 `queued`、已收件但索引未知 `unindexed` 和拒绝 `rejected`。`capabilities()` 报告观察能力。`exportJSON()` 返回独立 JSON 字符串，未授权时返回 `undefined`。
 - 算法 1 最多保存 128 个数值点并报告溢出。首载记录 TTFB、FCP 与 LCP 候选值。各访问单独记录 CLS 最大窗口、长任务和资源耗时。INP 是对最多 200 个可见交互 ID 的延迟估计，不能代替完整的线上 Web Vitals 统计。`resolveFrame(frame, map)` 只在 release 和 asset 都相同时调用宿主的 `lookup(line, column)`，行从 1 起，列从 0 起。不会下载 Source Map 或采集栈文本。
+
+## 3.x 第三期 · 反馈索引
+
+```js
+import { createFeedbackIndex } from 'aemeath-js/observation';
+const index = createFeedbackIndex(session, {
+  allowed: () => consent.link,
+  allowExport: () => consent.exportFeedback,
+});
+const detach = index.attach(recordingIndex); // 可选的 v1 端口
+const origin = request.completion();
+if (origin) index.mark('R1', origin); // 请求起点的访问，完成时可能已换页
+const file = index.exportJSON();
+detach?.();
+index.dispose();
+```
+
+传入已授权、已开始访问的 `ObservationSession` 或提供 `snapshot()` 的现有诊断实例。传入请求前请确认 `completion()` 有值。仅传反馈编号时取当前页，第三个参数可显式指定录像 ID。使用不含用户信息的短编号。拒绝重复编号和跨会话绑定，最多 128 条。可直接省略连接器，原有日志、上传和独立诊断不受影响。
+
+连接器不安装平台监听器。宿主负责在换页、暂停或缺片前结束录像区间，先在双方授权有效时导出两个索引，再解绑。撤权时立即 `dispose()` 并清除已交付的副本。编号无法代替阅读许可。`examples/observation.mjs` 包含单库用法。
