@@ -24,78 +24,101 @@ type WebHost = Pick<Window, 'addEventListener' | 'removeEventListener' | 'perfor
 export function startWebDiagnostics(options: DiagnosticOptions, host?: WebHost) {
   const { api, live, record, open, cleanup } = diagnostics(options);
   const observed: string[] = [];
+  let revision = 0, accepting = false;
   let cutoff = 0, first = true, firstShift = 0, lastShift = 0, cluster = 0, cls = 0;
   const interactions = new Map<number, number>();
   let lcp: number | undefined;
-  function consume(e: Entry, type: string) {
-    // A host getter can stop the diagnostic session during a single entry.
-    if (!live() || e.entryType !== type) return;
-    if (!live()) return;
+  function consume(e: Entry, type: string, current: () => boolean) {
+    // Reading one entry may synchronously stop the collector or navigate.
+    if (e.entryType !== type || !current()) return;
     const start = e.startTime;
-    if (!live() || !Number.isFinite(start) || start < cutoff) return;
+    if (!current() || !Number.isFinite(start) || start < cutoff) return;
+    const emit = (metric: string, value: number) => {
+      if (current()) record(metric, value);
+    };
     switch (type) {
       case 'navigation':
-        if (first) record('ttfbMs', (e.responseStart ?? NaN) - start);
+        if (first) emit('ttfbMs', (e.responseStart ?? NaN) - start);
         break;
       case 'paint':
-        if (first && e.name === 'first-contentful-paint') record('fcpMs', start);
+        if (first && e.name === 'first-contentful-paint') emit('fcpMs', start);
         break;
       case 'largest-contentful-paint':
         if (first && (lcp === undefined || lcp < start)) {
           lcp = start;
-          record('lcpCandidateMs', lcp);
+          emit('lcpCandidateMs', lcp);
         }
         break;
       case 'layout-shift': {
         const value = e.value;
-        if (!live() || e.hadRecentInput !== false || !live() || value === undefined || !Number.isFinite(value) || value < 0 || start < lastShift) break;
+        if (!current() || e.hadRecentInput !== false || !current() || value === undefined || !Number.isFinite(value) || value < 0 || start < lastShift) break;
         if (!cluster || start - lastShift >= 1000 || start - firstShift >= 5000) {
           firstShift = start;
           cluster = 0;
         }
         lastShift = start;
         cluster += value;
-        if (cluster > cls) { cls = cluster; record('clsMax', cls); }
+        if (cluster > cls) { cls = cluster; emit('clsMax', cls); }
         break;
       }
       case 'event': {
         const id = e.interactionId;
-        if (!live() || !id || !Number.isSafeInteger(id) || id < 1) break;
+        if (!current() || !id || !Number.isSafeInteger(id) || id < 1) break;
         const duration = e.duration;
-        if (!live() || !Number.isFinite(duration) || duration < 0 ||
+        if (!current() || !Number.isFinite(duration) || duration < 0 ||
             (!interactions.has(id) && interactions.size >= 200)) break;
         interactions.set(id, Math.max(interactions.get(id) ?? 0, duration));
         const sorted = [...interactions.values()].sort((a, b) => b - a);
-        record('inpEstimateMs', sorted[Math.floor(sorted.length / 50)]);
+        emit('inpEstimateMs', sorted[Math.floor(sorted.length / 50)]);
         break;
       }
-      case 'longtask': record('longTaskMs', e.duration); break;
-      case 'resource': record('resourceMs', e.duration); break;
+      case 'longtask': emit('longTaskMs', e.duration); break;
+      case 'resource': emit('resourceMs', e.duration); break;
     }
   }
   function visit(kind: 'restore' | 'route') {
     if (!live()) return;
-    try {
-      const at = target?.performance.now();
-      if (at === undefined || !Number.isFinite(at) || at < cutoff) return;
-      first = false;
-      cutoff = at;
-      firstShift = lastShift = cls = cluster = 0;
-      interactions.clear();
-      open(kind);
-    } catch { /* no mixed clock fallback */ }
+    // Retire the old visit before touching the host. A failed clock read
+    // cannot make the next page inherit its predecessor's measurements.
+    const owner = ++revision;
+    accepting = false;
+    first = false;
+    firstShift = lastShift = cls = cluster = 0;
+    interactions.clear();
+    let at: number | undefined;
+    try { at = target?.performance.now(); } catch { /* keep this visit unmeasured */ }
+    if (!live() || owner !== revision) return;
+    const opened = open(kind);
+    if (!live() || owner !== revision || at === undefined || !Number.isFinite(at) || at < cutoff) return;
+    cutoff = at;
+    accepting = opened;
   }
   let target: WebHost | undefined;
   if (live()) {
-    open('initial');
+    accepting = open('initial');
     try {
       target = host ?? (typeof window === 'undefined' ? undefined : window);
       const win = target;
       if (win) {
         function listen(key: string, handler: EventListener) {
           if (!live() || !win) return;
-          cleanup.push(() => win.removeEventListener(key, handler));
-          win.addEventListener(key, handler);
+          let installed = false;
+          const listener: EventListener = event => {
+            if (!installed || !live()) return;
+            try { handler(event); } catch { /* ignore a malformed host event */ }
+          };
+          const release = () => {
+            installed = false;
+            win.removeEventListener(key, listener);
+          };
+          try {
+            win.addEventListener(key, listener);
+            installed = live();
+            if (installed) cleanup.push(release);
+          } catch { /* an adapter can register a callback and then throw */ }
+          if (!installed) {
+            try { release(); } catch { /* the callback is already inert */ }
+          }
         }
         listen('pageshow', e => { if (live() && (e as PageTransitionEvent).persisted) visit('restore'); });
         listen('popstate', () => visit('route'));
@@ -106,13 +129,18 @@ export function startWebDiagnostics(options: DiagnosticOptions, host?: WebHost) 
             if (Observer.supportedEntryTypes && !Observer.supportedEntryTypes.includes(type)) continue;
             let active = false;
             const observer = new Observer(list => {
-              if (!active || !live()) return;
+              if (!active || !live() || !accepting) return;
+              const owner = revision;
+              const current = () => live() && owner === revision;
               try {
                 const entries = list.getEntries();
-                if (!live()) return;
-                for (const e of entries) {
-                  consume(e, type);
-                  if (!live()) break;
+                if (!current() || !Array.isArray(entries)) return;
+                const length = entries.length;
+                for (let i = 0; i < length && current(); i++) {
+                  try {
+                    const entry = entries[i];
+                    if (current()) consume(entry, type, current);
+                  } catch { /* skip only this entry */ }
                 }
               } catch { /* ignore incomplete host data */ }
             });

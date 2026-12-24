@@ -11,3 +11,23 @@ assert.deepEqual(JSON.parse(d.exportJSON()).points.map(p => p.value), [4,2]);
 assert.equal(JSON.parse(web.exportJSON()).state, 'local');
 web.stop();
 d.stop();
+
+// Simulate two router commits. Report timings only with a usable visit boundary.
+let deliver, time = NaN;
+class Observer {
+  static supportedEntryTypes = ['resource'];
+  constructor(callback) {
+    deliver = duration => callback({ getEntries: () => [{ entryType:'resource',startTime:15,duration }] });
+  }
+  observe() {}
+  disconnect() {}
+}
+const host = Object.assign(new EventTarget(), { PerformanceObserver:Observer, performance:{ now:() => time } });
+const visits = startWebDiagnostics(options, host);
+visits.route();
+deliver(30);
+time = 10;
+visits.route();
+deliver(20);
+assert.deepEqual(JSON.parse(visits.exportJSON()).points.map(p => p.value), [20]);
+visits.stop();

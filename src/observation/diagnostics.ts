@@ -68,13 +68,14 @@ export function diagnostics(options: DiagnosticOptions) {
   } catch { state = 'invalid'; }
 
   const live = () => collect && !!session;
-  function open(next: Kind) {
-    if (!live()) return;
+  function open(next: Kind): boolean {
+    if (!live()) return false;
     try {
-      if (!session?.startView(next) || !live()) return;
+      if (!session?.startView(next) || !live()) return false;
       visit = next;
       view++;
-    } catch { stop(); }
+      return true;
+    } catch { stop(); return false; }
   }
   function record(metric: string, value: number) {
     if (!live() || !view || !Number.isFinite(value) || value < 0 || value > Number.MAX_SAFE_INTEGER) return;

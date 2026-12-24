@@ -38,24 +38,26 @@ export function startMiniDiagnostics(options: DiagnosticOptions, wx: WeChat,
       record('updateExecutionMs', next.executionMs);
     } else record(next.phase + 'Ms', next.totalMs);
   }
+  function entry(item: unknown, source: 0 | 1) {
+    if (field(item, 'pageId') !== pageId) return;
+    const name = field(item, 'name'), type = field(item, 'entryType');
+    const phase = type === 'render' && name === 'firstRender' ? 'render' :
+      type === 'navigation' && name === 'appLaunch' ? 'launch' :
+      type === 'navigation' && name === 'route' ? 'route' : undefined;
+    if (!phase) return;
+    const startMs = field(item, 'startTime'), duration = field(item, 'duration');
+    if (!live()) return;
+    if (!tick(startMs) || !tick(duration)) { invalid++; return; }
+    if (seen.size >= 256 || startMs + duration > Number.MAX_SAFE_INTEGER) { invalid++; return; }
+    const signature = [phase, startMs, duration].join(':');
+    const occurrence = copies[source].get(signature) ?? 0;
+    copies[source].set(signature, occurrence + 1);
+    capture(signature + ':' + occurrence, { phase, startMs, endMs: startMs + duration });
+  }
   function read(list: readonly unknown[], source: 0 | 1) {
     for (let i = 0; i < 1024 && live() && i < list.length; i++) {
       if (!live()) return;
-      const item = list[i];
-      if (field(item, 'pageId') !== pageId) continue;
-      const name = field(item, 'name'), type = field(item, 'entryType');
-      const phase = type === 'render' && name === 'firstRender' ? 'render' :
-        type === 'navigation' && name === 'appLaunch' ? 'launch' :
-        type === 'navigation' && name === 'route' ? 'route' : undefined;
-      if (!phase) continue;
-      const startMs = field(item, 'startTime'), duration = field(item, 'duration');
-      if (!live()) return;
-      if (!tick(startMs) || !tick(duration)) { invalid++; continue; }
-      if (seen.size >= 256 || startMs + duration > Number.MAX_SAFE_INTEGER) { invalid++; continue; }
-      const signature = [phase, startMs, duration].join(':');
-      const occurrence = copies[source].get(signature) ?? 0;
-      copies[source].set(signature, occurrence + 1);
-      capture(signature + ':' + occurrence, { phase, startMs, endMs: startMs + duration });
+      try { entry(list[i], source); } catch { if (live()) invalid++; }
     }
   }
   if (live() && owner) {
