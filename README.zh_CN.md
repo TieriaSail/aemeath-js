@@ -655,6 +655,7 @@ export function observe() {
 - ID 使用 1–128 位不含身份信息的 ASCII 标识。观察结果允许为空。宿主适配器用 `autoAction(name, source)` 传入白名单动作，与手动动作共享同一个事件对象时去重。`startDuration` 单独计时。`lastView()` 仅保留上个关闭窗口，迟到结果不修改已关闭统计。
 - 将 `startObservation: session.startResource` 交给单个 NetworkPlugin。正文还需显式 bodies 和原网络开关许可。预算 budget 的 samplesPerMinute、resourcesPerMinute、logsPerMinute 和 sessionBytes 只约束新观察元数据与预留结果，业务数据仍需单独限流。查看 `status().budget`。
 - 需关联启动错误时，在错误发生前调用 `const detach = session.attachEarly()`，保留至日志初始化完成后调用 `detach()`。仅支持配套脚本，未关联的历史错误和独立兜底报文不补写关联。
+- 宿主时钟或 ID 回调可能同步结束动作、暂停采集或切页。被中断的创建操作可能返回 `undefined`。后续操作应从当前视图发起。已创建请求的完成信息仍保留原视图。启用 `idleTimeoutMs` 后，两次后台读取之间的单调时钟回退也会使原会话失效。
 - 暂停使旧句柄失效。切换账号使用 `changeIdentity(递增代次)` 并重新授权。撤权停止新增观察，已交付及历史持久化数据需另行清理。
 - `eventTransport(post)` 每次只执行一次尝试。回执须以自有数据属性提供 status 与 body，匹配版本 1、batchId、单项 logId 和持久标记。重复项还须同文，末片须确认整组。由原上传队列统一重试。 可选回执字段也要符合协议。重试延迟须为非负安全整数，回执字段非法时保留重试机会。
 

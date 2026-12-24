@@ -64,13 +64,15 @@ class Clock {
   get tick(): number { return this.last; }
   reanchor(): void { this.epoch++; this.anchor = undefined; }
 
-  sample(): Snapshot | undefined {
+  sample(current: () => boolean): Snapshot | undefined {
     try {
       const wall = Math.floor((this.options.wall ?? Date.now)());
+      if (!current()) return;
       const source = this.options.monotonic ??
         (typeof performance !== 'undefined' && performance.now ? () => performance.now() : undefined);
+      if (!current()) return;
       const tick = source ? Math.floor(source()) : wall;
-      if (![wall, tick].every(x => Number.isSafeInteger(x) && x >= 0)) return;
+      if (!current() || ![wall, tick].every(x => Number.isSafeInteger(x) && x >= 0)) return;
       const reset = !!this.anchor && (tick < this.last ||
         Math.abs(wall - this.anchor.wall - (tick - this.anchor.tick)) > 2000);
       if (reset) this.epoch++;
@@ -160,10 +162,11 @@ export class ObservationSession {
           (this.idle !== undefined && (!Number.isSafeInteger(this.idle) || this.idle <= 0)) ||
           this.rate < 0 || this.rate > 1) return false;
       const runtime = this.runtime ?? this.makeId();
+      if (!validId(runtime) || token !== this.generation) return false;
       const session = this.makeId();
+      if (!validId(session) || token !== this.generation) return false;
       const sample = this.rate > 0 && this.rate < 1 ? this.draw() : 0;
-      if (!validId(runtime) || !validId(session) || token !== this.generation ||
-          !Number.isFinite(sample) || sample < 0 || sample >= 1) return false;
+      if (token !== this.generation || !Number.isFinite(sample) || sample < 0 || sample >= 1) return false;
       this.runtime = runtime;
       this.session = session;
       this.selected = sample < this.rate;
@@ -229,7 +232,8 @@ export class ObservationSession {
     this.sampling = true;
     try {
       const token = this.generation;
-      const now = this.clock.sample();
+      const previousTick = this.clock.tick;
+      const now = this.clock.sample(() => token === this.generation);
       if (token !== this.generation) return;
       if (!now) {
         if (this.idle !== undefined) {
@@ -243,7 +247,7 @@ export class ObservationSession {
       const tick = this.clock.tick;
       const last = this.lastActivity;
       // The monotonic source can stop while the OS is asleep.
-      if (this.idle !== undefined && last && (tick < last.tick ||
+      if (this.idle !== undefined && last && (tick < previousTick || tick < last.tick ||
           tick - last.tick >= this.idle || now.occurredAtMs - last.wall >= this.idle)) {
         this.invalidateHandles();
         this.session = undefined;
@@ -288,8 +292,12 @@ export class ObservationSession {
   }
 
   startView(name: string): Span | undefined {
-    if (!validId(name)) return;
+    if (!validId(name) || this.sampling) return;
+    const grant = this.grant, token = this.generation;
     this.view?.end();
+    // Ending the old view reads the host clock. Only normal idle expiration
+    // may rotate this same grant into a new session on this navigation.
+    if (grant !== this.grant || (token !== this.generation && this.session)) return;
     return this.start('view', name);
   }
   /** Optional event identity, shared by automatic and manual observers of one interaction. */
@@ -301,6 +309,7 @@ export class ObservationSession {
     const base = this.observe(kind !== 'duration');
     if (!base) return;
     const token = this.generation;
+    const view = this.view;
     const previous = source && this.sources.get(source);
     if (previous && previous.span.link.viewId === base.viewId) {
       return previous.name === name && this.open.has(previous.span) ? previous.span : undefined;
@@ -308,7 +317,14 @@ export class ObservationSession {
     if (this.open.size >= 128) { this.dropped++; return; }
     let id: string;
     try { id = this.makeId(); } catch { return; }
-    if (!validId(id) || token !== this.generation) return;
+    // The host ID factory can navigate, finish a span or record this same
+    // interaction. Check the owner and capacity before spending the budget.
+    if (!validId(id) || token !== this.generation || view !== this.view) return;
+    const nested = source && this.sources.get(source);
+    if (nested && nested !== previous) {
+      return nested.name === name && this.open.has(nested.span) ? nested.span : undefined;
+    }
+    if (this.open.size >= 128) { this.dropped++; return; }
     const link = kind === 'duration' ? base :
       Object.freeze({ ...base, ...(kind === 'view' ? { viewId: id } : { actionId: id }) });
     // Reserve room for the final outcome up front. End never competes with a new resource.
@@ -341,7 +357,7 @@ export class ObservationSession {
         if (kind === 'view') this.previousView = result;
         return result;
       },
-      request: () => this.open.has(span) ? this.resource(link) : undefined,
+      request: () => this.open.has(span) ? this.resource(span) : undefined,
     });
     if (kind === 'view') this.view = span;
     if (source) this.sources.set(source, { name, span });
@@ -351,14 +367,15 @@ export class ObservationSession {
 
   startResource = (): ResourceObservation | undefined => this.resource();
 
-  private resource(owner?: LinkV1): ResourceObservation | undefined {
-    const token = this.generation;
+  private resource(owner?: Span): ResourceObservation | undefined {
+    const token = this.generation, view = this.view;
+    const current = () => token === this.generation && view === this.view && (!owner || this.open.has(owner));
     const now = this.grant?.mode === 'send' ? this.snapshot() : undefined;
-    if (!now || (owner && owner.viewId !== now.viewId)) return;
+    if (!now || !current() || (owner && owner.link.viewId !== now.viewId)) return;
     let resourceId: string;
     try { resourceId = this.makeId(); } catch { return; }
-    if (token !== this.generation || !validId(resourceId)) return;
-    const link = Object.freeze({ ...now, resourceId, ...(owner?.actionId ? { actionId: owner.actionId } : {}) });
+    if (!current() || !validId(resourceId)) return;
+    const link = Object.freeze({ ...now, resourceId, ...(owner?.link.actionId ? { actionId: owner.link.actionId } : {}) });
     if (!this.reserve('resources', link, 160) || token !== this.generation) return;
     const stats = this.stats;
     if (stats) stats.resources++;

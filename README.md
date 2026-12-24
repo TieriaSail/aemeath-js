@@ -676,6 +676,7 @@ export function observe() {
   the matching early capture script to this session until handoff. Install before
   the first error and keep it attached through logger initialization. Call `detach()`
   at teardown. No link is added to standalone fallback JSON or older errors.
+- A host clock or ID callback may synchronously close an action, pause or switch views. An interrupted operation can return `undefined`. Start new work under the current view. A request already created keeps its original view on completion. With `idleTimeoutMs`, a backwards monotonic clock expires the session even between two background reads.
 - `pause()` invalidates handles. `resume()` starts a new clock anchor. Use
   `changeIdentity(nextEpoch)` and reauthorize on account changes. `revoke()` stops
   new observations. Delete already delivered or persisted copies separately.

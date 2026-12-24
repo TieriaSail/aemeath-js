@@ -66,3 +66,16 @@ try {
   logger.destroy();
   session.destroy();
 }
+
+// A timed session rotates after a backwards tick, even without a foreground event.
+let tick = 100;
+const timed = new ObservationSession({ scope:'demo', identityEpoch:1, idleTimeoutMs:1000,
+  grant:{ mode:'send',policyVersion:'p1' }, wall:() => tick, monotonic:() => tick });
+const previousView = timed.startView('list');
+const pendingRead = timed.startResource();
+tick = 120;
+assert.ok(pendingRead.active());
+tick = 110;
+assert.equal(pendingRead.completion(), undefined);
+assert.notEqual(timed.startView('detail').link.sessionId, previousView.link.sessionId);
+timed.destroy();
