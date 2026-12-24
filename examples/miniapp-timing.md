@@ -45,3 +45,9 @@ Page({
 在宿主已有的更新回调中用同一实例调用 `this.diag?.update(this, res)`。不要为了诊断替换其他监听者。`capabilities()` 区分观察器、历史、页面归属、异常样本与仅转发更新。按 [PerformanceEntry 定义](https://github.com/wechat-miniprogram/api-typings/blob/master/types/wx/lib.wx.api.d.ts) 使用数值 pageId、startTime 和 duration，不读取 path。历史与实时按同一页面、指标、起点、耗时及同流出现次数配对，单流同值不合并。若宿主把不同事件报告为完全相同且两边不对应，仍有少计风险。更新按 [组件定义](https://github.com/wechat-miniprogram/api-typings/blob/master/types/wx/lib.wx.component.d.ts) 的 updateProcessId 去重，分别记录等待与执行时间。缺少归属的启动项直接放弃。
 
 Pass only an instance-owned numeric page ID. The host keeps its exclusive listener and forwards update results. Cross-stream matching uses occurrence counts for identical page, metric, start and duration values. Ambiguous matches may undercount. Events without page identity are ignored. Use `capabilities()` to check history and observer support. Run `node examples/diagnostics.mjs` for an offline example.
+
+### 中断与降级 · Interrupted observation
+
+页面卸载、切换身份或撤权时同步调用 `diag.stop()`。即使读取批次或字段期间发生撤权，诊断也会停止读取后续字段。观察器启动报错时会尝试立即断开，忽略迟到的回调。可用的历史数据和宿主主动转发的更新仍独立工作。
+
+Call `diag.stop()` on unload, identity changes or withdrawal. Stopping inside a batch prevents further field reads. A failed observer is disconnected if possible and its late callbacks are ignored. History and explicitly forwarded updates remain independent.

@@ -124,3 +124,94 @@ it('retains the sealed metric array when an adapter changes its argument', async
   expect(received).toEqual([0,0]);
   d.stop();
 });
+
+it.each(['update', 'observer', 'batch'] as const)('stops reading the current mini program %s on synchronous withdrawal', source => {
+  const page = {};
+  let notify!: (list: { getEntries(): unknown[] }) => void;
+  const observer = { observe:vi.fn(), disconnect:vi.fn() };
+  const d = startMiniDiagnostics(local,{ getPerformance: () => ({
+    createObserver(callback) { notify = callback; return observer; },
+  }) },page,1);
+  const reads: PropertyKey[] = [];
+  const protectedEntry = new Proxy({pageId:1,updateProcessId:1,name:'route',entryType:'navigation',
+    startTime:3,duration:5,pendingStartTimestamp:1,updateStartTimestamp:2,updateEndTimestamp:3}, {
+    getOwnPropertyDescriptor(target,key) {
+      reads.push(key);
+      d.stop();
+      return Reflect.getOwnPropertyDescriptor(target,key);
+    },
+  });
+  if (source === 'update') d.update(page,protectedEntry);
+  else if (source === 'observer') notify({getEntries:()=>[protectedEntry]});
+  else notify({getEntries:()=>new Proxy([protectedEntry],{get(target,key) {
+    reads.push(key);d.stop();return Reflect.get(target,key);
+  }})});
+  expect(reads).toEqual([source === 'batch' ? 'length' : source === 'update' ? 'updateProcessId' : 'pageId']);
+  expect(observer.disconnect).toHaveBeenCalledOnce();
+  expect(d.exportJSON()).toBeUndefined();
+});
+
+it('disconnects failed mini program observers immediately and ignores late batches while history stays usable', () => {
+  let notify!: (list: { getEntries(): unknown[] }) => void;
+  const disconnect = vi.fn(() => { throw Error('unavailable'); });
+  const page = {};
+  const entry = {pageId:1,name:'route',entryType:'navigation',startTime:3,duration:5};
+  const d = startMiniDiagnostics(local,{ getPerformance: () => ({
+    createObserver(callback) { notify = callback; return { observe() { throw Error('unsupported'); }, disconnect }; },
+    getEntries:()=>[entry],
+  }) },page,1);
+  try {
+    const getEntries = vi.fn(()=>[{...entry,duration:8}]);
+    notify({getEntries});
+    expect(getEntries).not.toHaveBeenCalled();
+    expect(disconnect).toHaveBeenCalledOnce();
+    expect(d.capabilities()).toMatchObject({observing:false,history:true});
+    expect(d.status().count).toBe(1);
+  } finally { d.stop(); }
+  expect(disconnect).toHaveBeenCalledOnce();
+});
+
+it('discards callbacks from a Web observer that failed to start', () => {
+  let notify!: (list: { getEntries(): unknown[] }) => void;
+  const disconnect = vi.fn();
+  class Observer {
+    static supportedEntryTypes = ['resource'];
+    constructor(callback: typeof notify) { notify = callback; }
+    observe() { throw Error('unavailable'); }
+    disconnect = disconnect;
+  }
+  const host = Object.assign(new EventTarget(),{ performance, PerformanceObserver:Observer });
+  const d = startWebDiagnostics(local,host as unknown as Window);
+  try {
+    const getEntries = vi.fn(()=>[{entryType:'resource',startTime:22,duration:4}]);
+    notify({getEntries});
+    expect(getEntries).not.toHaveBeenCalled();
+    expect(disconnect).toHaveBeenCalledOnce();
+    expect(d.capabilities()).toEqual([]);
+    expect(d.status().count).toBe(0);
+  } finally { d.stop(); }
+  expect(disconnect).toHaveBeenCalledOnce();
+});
+
+it('stops reading a live Web batch when a performance entry revokes permission', () => {
+  let notify!: (list: { getEntries(): unknown[] }) => void;
+  class Observer {
+    static supportedEntryTypes = ['resource'];
+    constructor(callback: typeof notify) { notify = callback; }
+    observe() {}
+    disconnect() {}
+  }
+  const host = Object.assign(new EventTarget(),{performance,PerformanceObserver:Observer});
+  const d = startWebDiagnostics(local,host as unknown as Window);
+  const reads: string[] = [];
+  const first = {
+    get entryType() { reads.push('entryType'); d.stop(); return 'resource'; },
+    get startTime() { reads.push('startTime'); return 0; },
+    get duration() { reads.push('duration'); return 2; },
+  };
+  const entries = [first,first];
+  Object.defineProperty(entries,1,{get(){reads.push('next');return first;}});
+  notify({getEntries:()=>entries});
+  expect(reads).toEqual(['entryType']);
+  expect(d.exportJSON()).toBeUndefined();
+});

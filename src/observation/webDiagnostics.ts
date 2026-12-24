@@ -28,37 +28,43 @@ export function startWebDiagnostics(options: DiagnosticOptions, host?: WebHost) 
   const interactions = new Map<number, number>();
   let lcp: number | undefined;
   function consume(e: Entry, type: string) {
-    if (!live() || e.entryType !== type || !Number.isFinite(e.startTime) || e.startTime < cutoff) return;
+    // A host getter can stop the diagnostic session during a single entry.
+    if (!live() || e.entryType !== type) return;
+    if (!live()) return;
+    const start = e.startTime;
+    if (!live() || !Number.isFinite(start) || start < cutoff) return;
     switch (type) {
       case 'navigation':
-        if (first) record('ttfbMs', (e.responseStart ?? NaN) - e.startTime);
+        if (first) record('ttfbMs', (e.responseStart ?? NaN) - start);
         break;
       case 'paint':
-        if (first && e.name === 'first-contentful-paint') record('fcpMs', e.startTime);
+        if (first && e.name === 'first-contentful-paint') record('fcpMs', start);
         break;
       case 'largest-contentful-paint':
-        if (first && (lcp === undefined || lcp < e.startTime)) {
-          lcp = e.startTime;
+        if (first && (lcp === undefined || lcp < start)) {
+          lcp = start;
           record('lcpCandidateMs', lcp);
         }
         break;
       case 'layout-shift': {
         const value = e.value;
-        if (e.hadRecentInput !== false || value === undefined || !Number.isFinite(value) || value < 0 || e.startTime < lastShift) break;
-        if (!cluster || e.startTime - lastShift >= 1000 || e.startTime - firstShift >= 5000) {
-          firstShift = e.startTime;
+        if (!live() || e.hadRecentInput !== false || !live() || value === undefined || !Number.isFinite(value) || value < 0 || start < lastShift) break;
+        if (!cluster || start - lastShift >= 1000 || start - firstShift >= 5000) {
+          firstShift = start;
           cluster = 0;
         }
-        lastShift = e.startTime;
+        lastShift = start;
         cluster += value;
         if (cluster > cls) { cls = cluster; record('clsMax', cls); }
         break;
       }
       case 'event': {
         const id = e.interactionId;
-        if (!id || !Number.isSafeInteger(id) || id < 1 || !Number.isFinite(e.duration) || e.duration < 0 ||
+        if (!live() || !id || !Number.isSafeInteger(id) || id < 1) break;
+        const duration = e.duration;
+        if (!live() || !Number.isFinite(duration) || duration < 0 ||
             (!interactions.has(id) && interactions.size >= 200)) break;
-        interactions.set(id, Math.max(interactions.get(id) ?? 0, e.duration));
+        interactions.set(id, Math.max(interactions.get(id) ?? 0, duration));
         const sorted = [...interactions.values()].sort((a, b) => b - a);
         record('inpEstimateMs', sorted[Math.floor(sorted.length / 50)]);
         break;
@@ -98,12 +104,27 @@ export function startWebDiagnostics(options: DiagnosticOptions, host?: WebHost) 
           if (!live()) break;
           try {
             if (Observer.supportedEntryTypes && !Observer.supportedEntryTypes.includes(type)) continue;
+            let active = false;
             const observer = new Observer(list => {
-              if (!live()) return;
-              try { for (const e of list.getEntries()) consume(e, type); } catch { /* ignore incomplete host data */ }
+              if (!active || !live()) return;
+              try {
+                const entries = list.getEntries();
+                if (!live()) return;
+                for (const e of entries) {
+                  consume(e, type);
+                  if (!live()) break;
+                }
+              } catch { /* ignore incomplete host data */ }
             });
-            cleanup.push(() => observer.disconnect());
-            observer.observe({ type, buffered: true, ...(type === 'event' ? { durationThreshold: 16 } : {}) });
+            const disconnect = () => { active = false; observer.disconnect(); };
+            active = true;
+            try {
+              observer.observe({ type, buffered: true, ...(type === 'event' ? { durationThreshold: 16 } : {}) });
+            } catch {
+              disconnect();
+              continue;
+            }
+            cleanup.push(disconnect);
             observed.push(type);
           } catch { /* unsupported type on this engine */ }
         }

@@ -11,13 +11,14 @@ interface WeChat {
     };
   };
 }
-const field = (o: unknown, key: string) => o && typeof o === 'object'
-  ? Object.getOwnPropertyDescriptor(o, key)?.value : undefined;
 const tick = (n: unknown): n is number => typeof n === 'number' && Number.isFinite(n) && n >= 0;
 
 export function startMiniDiagnostics(options: DiagnosticOptions, wx: WeChat,
   page: object, pageId: number) {
   const { api, live, open, record, cleanup } = diagnostics(options);
+  // Descriptors and array-like host objects may synchronously stop this session.
+  const field = (o: unknown, key: string) => live() && o && typeof o === 'object'
+    ? Object.getOwnPropertyDescriptor(o, key)?.value : undefined;
   const timing = createMiniAppTimingWindow(page, live);
   cleanup.push(timing.close);
   const seen = new Set<string>();
@@ -38,7 +39,8 @@ export function startMiniDiagnostics(options: DiagnosticOptions, wx: WeChat,
     } else record(next.phase + 'Ms', next.totalMs);
   }
   function read(list: readonly unknown[], source: 0 | 1) {
-    for (let i = 0; live() && i < list.length && i < 1024; i++) {
+    for (let i = 0; i < 1024 && live() && i < list.length; i++) {
+      if (!live()) return;
       const item = list[i];
       if (field(item, 'pageId') !== pageId) continue;
       const name = field(item, 'name'), type = field(item, 'entryType');
@@ -47,6 +49,7 @@ export function startMiniDiagnostics(options: DiagnosticOptions, wx: WeChat,
         type === 'navigation' && name === 'route' ? 'route' : undefined;
       if (!phase) continue;
       const startMs = field(item, 'startTime'), duration = field(item, 'duration');
+      if (!live()) return;
       if (!tick(startMs) || !tick(duration)) { invalid++; continue; }
       if (seen.size >= 256 || startMs + duration > Number.MAX_SAFE_INTEGER) { invalid++; continue; }
       const signature = [phase, startMs, duration].join(':');
@@ -60,13 +63,21 @@ export function startMiniDiagnostics(options: DiagnosticOptions, wx: WeChat,
     try {
       const perf = wx.getPerformance();
       try {
+        let active = false;
         const observer = perf.createObserver?.(list => {
-          try { if (live()) read(list.getEntries(), 1); } catch { invalid++; }
+          try { if (active && live()) read(list.getEntries(), 1); } catch { invalid++; }
         });
         if (observer) {
-          cleanup.push(() => observer.disconnect());
-          observer.observe({ entryTypes: ['navigation','render'] });
-          observing = true;
+          const disconnect = () => { active = false; observer.disconnect(); };
+          active = true;
+          try {
+            observer.observe({ entryTypes: ['navigation','render'] });
+            observing = true;
+            cleanup.push(disconnect);
+          } finally {
+            // A partial subscription can still deliver after observe throws.
+            if (!observing) disconnect();
+          }
         }
       } catch { /* history is still independent */ }
       if (live() && perf.getEntries) {
@@ -82,6 +93,7 @@ export function startMiniDiagnostics(options: DiagnosticOptions, wx: WeChat,
       if (!live() || !owner || instance !== page) return;
       try {
         const id = field(data, 'updateProcessId');
+        if (!live()) return;
         if (!Number.isSafeInteger(id) || id < 0) { invalid++; return; }
         capture('u:' + id, { phase: 'update', queuedAtMs: field(data, 'pendingStartTimestamp'),
           startMs: field(data, 'updateStartTimestamp'), endMs: field(data, 'updateEndTimestamp') });
