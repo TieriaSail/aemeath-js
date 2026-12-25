@@ -682,6 +682,8 @@ d.stop(); // 撤权、切换身份或卸载
 
 ## 3.x 第三期 · 反馈索引
 
+宿主库给数组或对象安装继承的 `toJSON` 时，诊断与反馈导出仍保留原有 JSON 结构。应用自己的序列化方式保持不变。
+
 ```js
 import { createFeedbackIndex } from 'aemeath-js/observation';
 const index = createFeedbackIndex(session, {

@@ -710,6 +710,8 @@ For WeChat, use the independent companion `require('aemeath-js/diagnostics').sta
 
 ## 3.x phase three · feedback index
 
+Diagnostic and feedback exports keep the same JSON structure if a host library installs an inherited `toJSON` on arrays or objects. Application serialization is unchanged.
+
 ```js
 import { createFeedbackIndex } from 'aemeath-js/observation';
 const index = createFeedbackIndex(session, {

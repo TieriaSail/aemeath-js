@@ -1,3 +1,4 @@
+import { projectionJSON } from './projectionJSON';
 import { readLink, validId, type LinkV1 } from './link';
 
 export interface FeedbackAccess {
@@ -136,7 +137,7 @@ export function createFeedbackIndex(source: { snapshot(): unknown }, access: Fee
       return true;
     },
     exportJSON(): string | undefined {
-      return current(true) ? JSON.stringify({ version: 1, kind: 'feedback', points: [...points.values()] }) : undefined;
+      return current(true) ? projectionJSON({ version: 1, kind: 'feedback', points: [...points.values()] }) : undefined;
     },
   };
 }

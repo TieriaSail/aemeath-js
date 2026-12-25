@@ -1,5 +1,5 @@
 import { expect, it, vi } from 'vitest';
-import { startMiniDiagnostics, startWebDiagnostics, type EventResponse } from '../src/observation';
+import { createFeedbackIndex, ObservationSession, startMiniDiagnostics, startWebDiagnostics, type EventResponse } from '../src/observation';
 
 const local = { mode: 'local', scope: 'demo', identityEpoch: 1, policyVersion: 'p',
   performance: true, allowExport: true } as const;
@@ -159,4 +159,28 @@ it('recovers from an out-of-range visit clock without accepting events in the ga
   d.route(); emit();
   expect(JSON.parse(d.exportJSON()!).points).toEqual([{ metric: 'resourceMs', value: 1, visit: 'route', view: 3 }]);
   d.stop();
+});
+
+// Simulate libraries installing a serializer before or after SDK initialization.
+function withSerializer<T>(prototype: object, task: () => T) {
+  const previous = Object.getOwnPropertyDescriptor(prototype, 'toJSON');
+  try {
+    Object.defineProperty(prototype, 'toJSON', { configurable: true, value: () => 'foreign' });
+    return task();
+  } finally {
+    if (previous) Object.defineProperty(prototype, 'toJSON', previous);
+    else Reflect.deleteProperty(prototype, 'toJSON');
+  }
+}
+
+it.each([Object.prototype, Array.prototype])('exports stable feedback in a shared runtime (%#)', prototype => {
+  const session = new ObservationSession({ ...local, grant: local });
+  session.startView('visit');
+  const index = createFeedbackIndex(session, { allowed: () => true, allowExport: () => true });
+  expect(index.mark('point')).toBe(true);
+  const original = index.exportJSON();
+  expect(JSON.parse(original!).points[0].id).toBe('point');
+  expect(withSerializer(prototype, () => index.exportJSON())).toBe(original);
+  index.dispose();
+  session.destroy();
 });

@@ -1,3 +1,4 @@
+import { projectionJSON } from './projectionJSON';
 import { LogLevel } from '../types';
 import { generateId } from '../utils/generateId';
 import { validId, type LinkV1 } from './link';
@@ -150,13 +151,7 @@ export function diagnostics(options: DiagnosticOptions) {
   }
   const api = {
     status, send, stop,
-    exportJSON: () => {
-      if (!allowExport) return;
-      // Shadow serializers installed by other libraries on Object or Array.
-      const copy = points.map(p => Object.assign(Object.create(null), p));
-      Object.defineProperty(copy, 'toJSON', { value: undefined });
-      return JSON.stringify(Object.assign(Object.create(null), { sdk: 'aemeath', algorithm: 1, ...status(), points: copy }));
-    },
+    exportJSON: () => allowExport ? projectionJSON({ sdk: 'aemeath', algorithm: 1, ...status(), points }) : undefined,
     snapshot: () => session?.snapshot(),
   };
   return { api, open, live, record, countOverflow, cleanup };
