@@ -677,6 +677,7 @@ d.stop(); // 撤权、切换身份或卸载
 - `mode: 'off'` 不安装监听器。`local` 只在内存记录。`send` 需要显式提供 `post(batch)`，仅 `await d.send()` 发出一次诊断，返回值以逐项持久回执为准。并发调用不重复发送，重试时取响应（含 503）和匹配项中较长的有效 `retryAfterMs`。提前调用 `send()` 返回 `queued`，不会再次发请求。计时起点不可用或时钟退到起点之前时，从下一次有效读数开始重新等待完整时长。页面卸载时调用 `stop()` 释放页面引用，等待中的本地调用会返回 `forbidden`，已发出的请求无法撤回。参见 `examples/diagnostics.mjs`。`performance` 和 `allowExport` 分别授权。`sampleRate` 范围为 0 至 1。
 - Web 诊断在切页或从 BFCache 恢复时开启新访问。时钟不可用、回退或视图数达到上限时，暂停记录指标，直到下一次成功切页或恢复。单条记录读取失败只跳过该条。处理一批记录时发生切页，会丢弃该批剩余记录。
 - `diagnosticState(handle)` 可区分未加载 `not-loaded`、配置错误 `invalid`、关闭 `off`、撤权 `forbidden`、未采样 `not-sampled`、本地 `local`、待发送 `ready`、待确认 `queued`、已收件但索引未知 `unindexed` 和拒绝 `rejected`。`capabilities()` 报告观察能力。`exportJSON()` 返回独立 JSON 字符串，未授权时返回 `undefined`。
+- 存满 128 个点后，符合条件的溢出数据仍计入 `status().dropped`，无需继续对交互耗时排序。越界数值不影响后续峰值。每次发送使用独立的指标和关联信息副本，`stop()` 后停止读取迟到回执。
 - 算法 1 最多保存 128 个数值点并报告溢出。首载记录 TTFB、FCP 与 LCP 候选值。各访问单独记录 CLS 最大窗口、长任务和资源耗时。INP 是对最多 200 个可见交互 ID 的延迟估计，不能代替完整的线上 Web Vitals 统计。`resolveFrame(frame, map)` 只在 release 和 asset 都相同时调用宿主的 `lookup(line, column)`，行从 1 起，列从 0 起。不会下载 Source Map 或采集栈文本。
 
 ## 3.x 第三期 · 反馈索引

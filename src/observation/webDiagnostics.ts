@@ -22,17 +22,21 @@ type WebHost = Pick<Window, 'addEventListener' | 'removeEventListener' | 'perfor
   { PerformanceObserver?: typeof PerformanceObserver };
 
 export function startWebDiagnostics(options: DiagnosticOptions, host?: WebHost) {
-  const { api, live, record, open, cleanup } = diagnostics(options);
+  const { api, live, record, countOverflow, open, cleanup } = diagnostics(options);
   const observed: string[] = [];
   let revision = 0, accepting = false;
   let cutoff = 0, first = true, firstShift = 0, lastShift = 0, cluster = 0, cls = 0;
   const interactions = new Map<number, number>();
+  function estimateInteraction() {
+    const sorted = [...interactions.values()].sort((a, b) => b - a);
+    return sorted[Math.floor(sorted.length / 50)];
+  }
   let lcp: number | undefined;
   function consume(e: Entry, type: string, current: () => boolean) {
     // Reading one entry may synchronously stop the collector or navigate.
     if (e.entryType !== type || !current()) return;
     const start = e.startTime;
-    if (!current() || !Number.isFinite(start) || start < cutoff) return;
+    if (!current() || !Number.isFinite(start) || start < cutoff || start > Number.MAX_SAFE_INTEGER) return;
     const emit = (metric: string, value: number) => {
       if (current()) record(metric, value);
     };
@@ -51,11 +55,13 @@ export function startWebDiagnostics(options: DiagnosticOptions, host?: WebHost) 
         break;
       case 'layout-shift': {
         const value = e.value;
-        if (!current() || e.hadRecentInput !== false || !current() || value === undefined || !Number.isFinite(value) || value < 0 || start < lastShift) break;
+        if (!current() || e.hadRecentInput !== false || !current() || value === undefined || !Number.isFinite(value) || value < 0 ||
+            value > Number.MAX_SAFE_INTEGER || start < lastShift) break;
         if (!cluster || start - lastShift >= 1000 || start - firstShift >= 5000) {
           firstShift = start;
           cluster = 0;
         }
+        if (cluster + value > Number.MAX_SAFE_INTEGER) break;
         lastShift = start;
         cluster += value;
         if (cluster > cls) { cls = cluster; emit('clsMax', cls); }
@@ -65,11 +71,11 @@ export function startWebDiagnostics(options: DiagnosticOptions, host?: WebHost) 
         const id = e.interactionId;
         if (!current() || !id || !Number.isSafeInteger(id) || id < 1) break;
         const duration = e.duration;
-        if (!current() || !Number.isFinite(duration) || duration < 0 ||
+        if (!current() || !Number.isFinite(duration) || duration < 0 || duration > Number.MAX_SAFE_INTEGER ||
             (!interactions.has(id) && interactions.size >= 200)) break;
         interactions.set(id, Math.max(interactions.get(id) ?? 0, duration));
-        const sorted = [...interactions.values()].sort((a, b) => b - a);
-        emit('inpEstimateMs', sorted[Math.floor(sorted.length / 50)]);
+        // Keep admission and dropped counts exact without sorting after saturation.
+        if (!countOverflow()) emit('inpEstimateMs', estimateInteraction());
         break;
       }
       case 'longtask': emit('longTaskMs', e.duration); break;
@@ -89,7 +95,7 @@ export function startWebDiagnostics(options: DiagnosticOptions, host?: WebHost) 
     try { at = target?.performance.now(); } catch { /* keep this visit unmeasured */ }
     if (!live() || owner !== revision) return;
     const opened = open(kind);
-    if (!live() || owner !== revision || at === undefined || !Number.isFinite(at) || at < cutoff) return;
+    if (!live() || owner !== revision || at === undefined || !Number.isFinite(at) || at < cutoff || at > Number.MAX_SAFE_INTEGER) return;
     cutoff = at;
     accepting = opened;
   }

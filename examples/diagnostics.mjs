@@ -45,3 +45,19 @@ await remote.send();
 assert.equal(attempts, 1);
 remote.stop();
 assert.equal((await remote.send()).state, 'forbidden');
+
+// Two independent collectors can share a host. Stopping one leaves the other active.
+const panes = [startWebDiagnostics(options), startWebDiagnostics(options)];
+panes[0].stop();
+assert.equal(panes[0].status().state, 'forbidden');
+assert.equal(panes[1].status().state, 'local');
+panes[1].stop();
+
+// Unmount while waiting for a receipt. The application still owns network cancellation.
+let settle;
+const blocked = startWebDiagnostics({ ...options, mode: 'send',
+  post: () => new Promise(resolve => { settle = resolve; }) });
+const waiting = blocked.send();
+blocked.stop();
+assert.equal((await waiting).state, 'forbidden');
+settle({ status: 503 });

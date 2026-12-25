@@ -26,16 +26,19 @@ function retry(response?: unknown, item?: unknown): UploadResult {
 
 // Treat acknowledgements as decoded wire data. Never infer success from a
 // prototype or run a getter supplied by a transport adapter.
-function field(source: unknown, key: string): unknown {
-  if (!source || typeof source !== 'object') return;
-  return Object.getOwnPropertyDescriptor(source, key)?.value;
+type Lifetime = { stopped: boolean };
+function descriptor(source: unknown, key: string, lifetime?: Lifetime) {
+  if (lifetime?.stopped || !source || typeof source !== 'object') return;
+  const prop = Object.getOwnPropertyDescriptor(source, key);
+  return lifetime?.stopped ? undefined : prop;
 }
 
 // Optional fields must still conform to receipts-v1 when supplied. A malformed
 // terminal answer must neither confirm the item nor discard it as rejected.
-function validReceiptFields(item: object): boolean {
+function validReceiptFields(item: object, lifetime?: Lifetime): boolean {
   for (const key of ['durable', 'sameContent', 'completedGroup', 'retryAfterMs']) {
-    const prop = Object.getOwnPropertyDescriptor(item, key);
+    const prop = descriptor(item, key, lifetime);
+    if (lifetime?.stopped) return false;
     if (!prop) continue;
     if (!('value' in prop)) return false;
     const value = prop.value;
@@ -50,6 +53,13 @@ function validReceiptFields(item: object): boolean {
 
 /** One physical attempt, never a retry loop. UploadPlugin owns the retry budget. */
 export function eventTransport(post: (batch: EventBatch) => Promise<EventResponse>): UploadCallback {
+  return createTransport(post);
+}
+
+// Diagnostic stop can race the response or run inside an adapter's descriptor trap.
+// Share only a flag with the reader, never the session or the page.
+export function createTransport(post: (batch: EventBatch) => Promise<EventResponse>, lifetime?: Lifetime): UploadCallback {
+  const field = (source: unknown, key: string): unknown => descriptor(source, key, lifetime)?.value;
   return async log => {
     let wait: unknown;
     try {
@@ -68,7 +78,7 @@ export function eventTransport(post: (batch: EventBatch) => Promise<EventRespons
         if (part.index === part.total) finalGroup = part.groupId;
       }
       const reply = await post({ version: 1, batchId, events: [log] });
-      if (Array.isArray(reply)) return retry();
+      if (lifetime?.stopped || Array.isArray(reply)) return retry();
       const code = field(reply, 'status');
       if (typeof code !== 'number' || !Number.isInteger(code) || code < 100 || code > 599) return retry();
       // A response-wide delay survives an incomplete or unrelated item receipt.
@@ -78,10 +88,10 @@ export function eventTransport(post: (batch: EventBatch) => Promise<EventRespons
       if (Array.isArray(body)) return retry(wait);
       const results = field(body, 'results');
       if (field(body, 'version') !== 1 || field(body, 'batchId') !== batchId ||
-          !Array.isArray(results) || results.length !== 1) return retry(wait);
+          !Array.isArray(results) || field(results, 'length') !== 1) return retry(wait);
       const receipt = field(results, '0');
       if (!receipt || typeof receipt !== 'object' || Array.isArray(receipt) ||
-          field(receipt, 'logId') !== logId || !validReceiptFields(receipt)) return retry(wait);
+          field(receipt, 'logId') !== logId || !validReceiptFields(receipt, lifetime)) return retry(wait);
       const group = field(receipt, 'completedGroup');
       if (group !== undefined && group !== finalGroup) return retry(wait);
       const status = field(receipt, 'status');

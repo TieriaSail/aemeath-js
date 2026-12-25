@@ -1,7 +1,7 @@
 import { LogLevel } from '../types';
 import { generateId } from '../utils/generateId';
-import { validId } from './link';
-import { eventTransport, type EventBatch, type EventResponse } from './receipt';
+import { validId, type LinkV1 } from './link';
+import { createTransport, type EventBatch, type EventResponse } from './receipt';
 import { ObservationSession } from './session';
 
 export type DiagnosticOptions = { mode: 'off' } | {
@@ -29,8 +29,10 @@ export function diagnostics(options: DiagnosticOptions) {
   let session: ObservationSession | undefined;
   let visit: Kind = 'initial', view = 0, dropped = 0;
   let collect = false, allowExport = false;
-  let transport: ReturnType<typeof eventTransport> | undefined;
-  let pending: Parameters<ReturnType<typeof eventTransport>>[0] | undefined;
+  let transport: ReturnType<typeof createTransport> | undefined;
+  const lifetime = { stopped: false };
+  let pending: { logId: string; level: LogLevel; timestamp: number; message: string;
+    context: { link: LinkV1; metrics: Point[] } } | undefined;
   let running = false, retryDelay = 0;
   let retryStart: number | undefined;
   let cancelWait: (() => void) | undefined;
@@ -43,6 +45,7 @@ export function diagnostics(options: DiagnosticOptions) {
   }
   const cleanup: (() => void)[] = [];
   const stop = () => {
+    lifetime.stopped = true;
     collect = allowExport = false;
     session?.destroy();
     session = transport = pending = undefined;
@@ -72,7 +75,7 @@ export function diagnostics(options: DiagnosticOptions) {
         else {
           allowExport = get('allowExport') === true;
           collect = get('performance') === true;
-          if (mode === 'send') transport = eventTransport(get('post'));
+          if (mode === 'send') transport = createTransport(get('post'), lifetime);
           state = mode === 'send' ? 'ready' : 'local';
         }
       }
@@ -89,10 +92,15 @@ export function diagnostics(options: DiagnosticOptions) {
       return true;
     } catch { stop(); return false; }
   }
+  // Count an eligible overflow even if we skip computing its aggregate.
+  function countOverflow() {
+    if (points.length < 128) return false;
+    dropped++;
+    return true;
+  }
   function record(metric: string, value: number) {
     if (!live() || !view || !Number.isFinite(value) || value < 0 || value > Number.MAX_SAFE_INTEGER) return;
-    if (points.length === 128) { dropped++; return; }
-    points.push({ metric, value, visit, view });
+    if (!countOverflow()) points.push({ metric, value, visit, view });
   }
   const status = () => ({ version: 1 as const, state, performance: live(), count: points.length, dropped });
   // Only submit one fixed diagnostic event at a time. Durable receipt != search visibility.
@@ -120,7 +128,8 @@ export function diagnostics(options: DiagnosticOptions) {
       if (!transport || !pending) return status();
       state = 'queued';
       // The adapter receives a fresh, disposable copy on every attempt.
-      const attempt = JSON.parse(JSON.stringify({ ...pending, requestId }));
+      const { link, metrics } = pending.context;
+      const attempt = { ...pending, requestId, context: { link: { ...link }, metrics: metrics.map(p => ({ ...p })) } };
       if (!transport || !session) return status();
       // Install the local cancellation before post(), which can itself call stop().
       const stopped = new Promise<undefined>(resolve => { cancelWait = () => resolve(undefined); });
@@ -141,8 +150,14 @@ export function diagnostics(options: DiagnosticOptions) {
   }
   const api = {
     status, send, stop,
-    exportJSON: () => allowExport ? JSON.stringify({ sdk: 'aemeath', algorithm: 1, ...status(), points }) : undefined,
+    exportJSON: () => {
+      if (!allowExport) return;
+      // Shadow serializers installed by other libraries on Object or Array.
+      const copy = points.map(p => Object.assign(Object.create(null), p));
+      Object.defineProperty(copy, 'toJSON', { value: undefined });
+      return JSON.stringify(Object.assign(Object.create(null), { sdk: 'aemeath', algorithm: 1, ...status(), points: copy }));
+    },
     snapshot: () => session?.snapshot(),
   };
-  return { api, open, live, record, cleanup };
+  return { api, open, live, record, countOverflow, cleanup };
 }
