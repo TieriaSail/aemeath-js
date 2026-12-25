@@ -285,7 +285,9 @@ export class ObservationSession {
 
   private reserve(kind: 'logs' | 'resources' | 'samples', link: LinkV1, extra = 0): boolean {
     try {
-      if (this.budget.take(kind, this.clock.tick, JSON.stringify(link).length + extra)) return true;
+      // The flat, SDK-owned link must not inherit a host toJSON hook.
+      const fields = Object.assign(Object.create(null), link);
+      if (this.budget.take(kind, this.clock.tick, JSON.stringify(fields).length + extra)) return true;
     } catch { /* decline if the size cannot be measured */ }
     this.dropped++;
     return false;

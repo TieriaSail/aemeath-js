@@ -56,6 +56,16 @@ try {
   assert.equal(feedback.exportJSON(), undefined); // A paused export keeps the current in-memory index.
   exportEnabled = true;
   assert.equal(JSON.parse(feedback.exportJSON()).points[0].link.viewId, page.link.viewId);
+  // A disconnected recorder can retain its reader, but it cannot read the next session.
+  // 解绑后，旧录制器保存的回调不能读取下一次会话。
+  let read;
+  const detach = feedback.attach({ version: 1, connect(snapshot) {
+    read = snapshot;
+    return () => {};
+  } });
+  assert.equal(read().sessionId, session.snapshot().sessionId);
+  detach();
+  assert.equal(read(), undefined);
   feedback.dispose();
   assert.ok(session.snapshot());
   session.changeIdentity(2);

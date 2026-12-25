@@ -725,6 +725,8 @@ index.dispose();
 
 Borrow a granted `ObservationSession` with an active view or a diagnostic instance with `snapshot()`. Check completion before passing it. Omit the origin to mark the current view. Supply a third argument for an explicit recording ID. Use opaque identifiers. The index accepts up to 128 unique points and rejects other sessions. Logging and uploads remain independent.
 
+Disconnect before replacing a recorder. A retained reader becomes inert after detach. If registration pauses, destroys or replaces the session, `attach()` returns `undefined` and releases the connection. Call `dispose()` to drop the borrowed provider and permission callbacks. The session itself remains yours. Detaching the early capture bridge also retires pending tokens. Observation byte budgets ignore inherited JSON serializers.
+
 Keep permission callbacks synchronous and side-effect free. They may run several times. Disabling export alone preserves local points. Losing link permission closes the index and disconnects its peer. Create a new index after restoring access.
 
 If the host clock restarts before the current limit window, the existing usage carries over for another minute on the new clock. The session byte limit still applies.

@@ -13,20 +13,25 @@ function current(): Bridge | undefined {
 export function attachEarly(capture: () => (() => LinkV1 | undefined) | undefined): () => void {
   try {
     if (typeof window !== 'undefined' && !(key in window)) {
-      const pending = new WeakMap<object, () => LinkV1 | undefined>();
+      let lease: { capture: typeof capture; pending: WeakMap<object, () => LinkV1 | undefined> } | undefined =
+        { capture, pending: new WeakMap() };
       const bridge: Bridge = {
         capture(token) {
-          const take = capture();
-          if (take) pending.set(token, take);
+          const take = lease?.capture();
+          if (take) lease?.pending.set(token, take);
         },
         take(token) {
-          const take = pending.get(token);
-          pending.delete(token);
-          return take?.();
+          const take = lease?.pending.get(token);
+          lease?.pending.delete(token);
+          const link = take?.();
+          return lease ? link : undefined;
         },
       };
       Object.defineProperty(window, key, { configurable: true, value: Object.freeze(bridge) });
       return () => {
+        // A different bundle may still hold the bridge or an old token.
+        if (!lease) return;
+        lease = undefined;
         try { if (current() === bridge) Reflect.deleteProperty(window, key); } catch { /* detached */ }
       };
     }
