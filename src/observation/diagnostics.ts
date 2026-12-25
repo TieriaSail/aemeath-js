@@ -31,7 +31,7 @@ export function diagnostics(options: DiagnosticOptions) {
   let visit: Kind = 'initial', view = 0, dropped = 0;
   let collect = false, allowExport = false;
   let transport: ReturnType<typeof createTransport> | undefined;
-  const lifetime = { stopped: false };
+  const lifetime: Parameters<typeof createTransport>[0] = {};
   let pending: { logId: string; level: LogLevel; timestamp: number; message: string;
     context: { link: LinkV1; metrics: Point[] } } | undefined;
   let running = false, retryDelay = 0;
@@ -46,7 +46,7 @@ export function diagnostics(options: DiagnosticOptions) {
   }
   const cleanup: (() => void)[] = [];
   const stop = () => {
-    lifetime.stopped = true;
+    lifetime.post = undefined;
     collect = allowExport = false;
     session?.destroy();
     session = transport = pending = undefined;
@@ -76,7 +76,10 @@ export function diagnostics(options: DiagnosticOptions) {
         else {
           allowExport = get('allowExport') === true;
           collect = get('performance') === true;
-          if (mode === 'send') transport = createTransport(get('post'), lifetime);
+          if (mode === 'send') {
+            lifetime.post = get('post');
+            transport = createTransport(lifetime);
+          }
           state = mode === 'send' ? 'ready' : 'local';
         }
       }

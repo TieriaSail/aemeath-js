@@ -26,19 +26,24 @@ function retry(response?: unknown, item?: unknown): UploadResult {
 
 // Treat acknowledgements as decoded wire data. Never infer success from a
 // prototype or run a getter supplied by a transport adapter.
-type Lifetime = { stopped: boolean };
-function descriptor(source: unknown, key: string, lifetime?: Lifetime) {
-  if (lifetime?.stopped || !source || typeof source !== 'object') return;
+type Lifetime = { post?: (batch: EventBatch) => Promise<EventResponse> };
+// Keep the application callback out of the suspended async frame. Use a bare
+// call to preserve the receiver contract of eventTransport.
+function dispatch({ post }: Lifetime, batch: EventBatch) {
+  return post?.(batch);
+}
+function descriptor(source: unknown, key: string, lifetime: Lifetime) {
+  if (!lifetime.post || !source || typeof source !== 'object') return;
   const prop = Object.getOwnPropertyDescriptor(source, key);
-  return lifetime?.stopped ? undefined : prop;
+  return !lifetime.post ? undefined : prop;
 }
 
 // Optional fields must still conform to receipts-v1 when supplied. A malformed
 // terminal answer must neither confirm the item nor discard it as rejected.
-function validReceiptFields(item: object, lifetime?: Lifetime): boolean {
+function validReceiptFields(item: object, lifetime: Lifetime): boolean {
   for (const key of ['durable', 'sameContent', 'completedGroup', 'retryAfterMs']) {
     const prop = descriptor(item, key, lifetime);
-    if (lifetime?.stopped) return false;
+    if (!lifetime.post) return false;
     if (!prop) continue;
     if (!('value' in prop)) return false;
     const value = prop.value;
@@ -53,12 +58,12 @@ function validReceiptFields(item: object, lifetime?: Lifetime): boolean {
 
 /** One physical attempt, never a retry loop. UploadPlugin owns the retry budget. */
 export function eventTransport(post: (batch: EventBatch) => Promise<EventResponse>): UploadCallback {
-  return createTransport(post);
+  return createTransport({ post });
 }
 
 // Diagnostic stop can race the response or run inside an adapter's descriptor trap.
-// Share only a flag with the reader, never the session or the page.
-export function createTransport(post: (batch: EventBatch) => Promise<EventResponse>, lifetime?: Lifetime): UploadCallback {
+// Clearing the adapter makes pending and future reads inert.
+export function createTransport(lifetime: Lifetime): UploadCallback {
   const field = (source: unknown, key: string): unknown => descriptor(source, key, lifetime)?.value;
   return async log => {
     let wait: unknown;
@@ -77,8 +82,8 @@ export function createTransport(post: (batch: EventBatch) => Promise<EventRespon
         }
         if (part.index === part.total) finalGroup = part.groupId;
       }
-      const reply = await post({ version: 1, batchId, events: [log] });
-      if (lifetime?.stopped || Array.isArray(reply)) return retry();
+      const reply = await dispatch(lifetime, { version: 1, batchId, events: [log] });
+      if (!lifetime.post || Array.isArray(reply)) return retry();
       const code = field(reply, 'status');
       if (typeof code !== 'number' || !Number.isInteger(code) || code < 100 || code > 599) return retry();
       // A response-wide delay survives an incomplete or unrelated item receipt.

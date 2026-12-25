@@ -21,6 +21,16 @@ const types = ['navigation','paint','largest-contentful-paint','layout-shift','e
 type WebHost = Pick<Window, 'addEventListener' | 'removeEventListener' | 'performance'> &
   { PerformanceObserver?: typeof PerformanceObserver };
 
+// Third-party event adapters can retain the exact listener after removal.
+// The callback they receive has no host references before install or after stop.
+function delivery<T>() {
+  let handle: ((event: T) => void) | undefined;
+  return {
+    invoke: (event: T) => handle?.(event),
+    set(next?: (event: T) => void) { handle = next; },
+  };
+}
+
 export function startWebDiagnostics(options: DiagnosticOptions, host?: WebHost) {
   const { api, live, record, countOverflow, open, cleanup } = diagnostics(options);
   const observed: string[] = [];
@@ -109,23 +119,23 @@ export function startWebDiagnostics(options: DiagnosticOptions, host?: WebHost) 
       if (win) {
         function listen(key: string, handler: EventListener) {
           if (!live() || !win) return;
-          let installed = false;
-          const listener: EventListener = event => {
-            if (!installed || !live()) return;
-            try { handler(event); } catch { /* ignore a malformed host event */ }
-          };
+          const listener = delivery<Event>();
           const release = () => {
-            installed = false;
-            win.removeEventListener(key, listener);
+            listener.set();
+            win.removeEventListener(key, listener.invoke);
           };
           try {
-            win.addEventListener(key, listener);
-            installed = live();
-            if (installed) cleanup.push(release);
+            win.addEventListener(key, listener.invoke);
+            if (live()) {
+              listener.set(event => {
+                if (!live()) return;
+                try { handler(event); } catch { /* ignore a malformed host event */ }
+              });
+              cleanup.push(release);
+              return;
+            }
           } catch { /* an adapter can register a callback and then throw */ }
-          if (!installed) {
-            try { release(); } catch { /* the callback is already inert */ }
-          }
+          try { release(); } catch { /* the callback is already inert */ }
         }
         listen('pageshow', e => { if (live() && (e as PageTransitionEvent).persisted) visit('restore'); });
         listen('popstate', () => visit('route'));
@@ -134,9 +144,10 @@ export function startWebDiagnostics(options: DiagnosticOptions, host?: WebHost) 
           if (!live()) break;
           try {
             if (Observer.supportedEntryTypes && !Observer.supportedEntryTypes.includes(type)) continue;
-            let active = false;
-            const observer = new Observer(list => {
-              if (!active || !live() || !accepting) return;
+            const listener = delivery<PerformanceObserverEntryList>();
+            const observer = new Observer(listener.invoke);
+            listener.set(list => {
+              if (!live() || !accepting) return;
               const owner = revision;
               const current = () => live() && owner === revision;
               try {
@@ -151,8 +162,7 @@ export function startWebDiagnostics(options: DiagnosticOptions, host?: WebHost) 
                 }
               } catch { /* ignore incomplete host data */ }
             });
-            const disconnect = () => { active = false; observer.disconnect(); };
-            active = true;
+            const disconnect = () => { listener.set(); observer.disconnect(); };
             try {
               observer.observe({ type, buffered: true, ...(type === 'event' ? { durationThreshold: 16 } : {}) });
             } catch {

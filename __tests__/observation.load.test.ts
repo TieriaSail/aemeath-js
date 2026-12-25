@@ -184,3 +184,41 @@ it.each([Object.prototype, Array.prototype])('exports stable feedback in a share
   index.dispose();
   session.destroy();
 });
+
+it('leaves retained host callbacks inert and keeps sender receiver and listener identity', async () => {
+  const installed = new Map<string, EventListener>();
+  const removed = new Map<string, EventListener>();
+  let entries!: (list: object) => void;
+  const clock = vi.fn(() => 1);
+  const read = vi.fn(() => []);
+  class Observer {
+    static supportedEntryTypes = ['resource'];
+    constructor(send: (list: object) => void) { entries = send; }
+    observe() {}
+    disconnect() { throw Error('already gone'); }
+  }
+  const target = {
+    PerformanceObserver: Observer, performance: { now: clock },
+    addEventListener(key: string, listener: EventListener) { installed.set(key, listener); },
+    removeEventListener(key: string, listener: EventListener) {
+      removed.set(key, listener);
+      throw Error('unmounted');
+    },
+  };
+  let receiver: unknown = null;
+  const handle = startWebDiagnostics({ ...local, mode: 'send', post: async function (this: unknown) {
+    receiver = this;
+    return { status: 503 };
+  } }, target as unknown as Window);
+  entries({ getEntries: read });
+  installed.get('popstate')!(new Event('popstate'));
+  await handle.send();
+  handle.stop();
+  entries({ getEntries: read });
+  installed.get('popstate')!(new Event('popstate'));
+  expect(receiver).toBeUndefined();
+  expect(removed.size).toBe(2);
+  for (const [key, listener] of installed) expect(removed.get(key)).toBe(listener);
+  expect(read).toHaveBeenCalledOnce();
+  expect(clock).toHaveBeenCalledOnce();
+});
