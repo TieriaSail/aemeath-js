@@ -686,6 +686,8 @@ export function observe() {
   true, duplicates require sameContent true, final fragments require completedGroup.
   Only the upload queue retries. Do not treat an HTTP 200 alone as delivery.
   Optional receipt fields must also be valid. Use nonnegative safe integers for retry delays. Malformed receipts leave the item eligible for retry.
+  Use plain data for each receipt. The adapter reads each receipt field once, so a later change to `durable` cannot confirm an item.
+- Call `end()` once per span. Requests already started can still finish. Pause, idle expiry, identity changes, a new grant, revocation and destruction detach old handles from the session. A retained `link` still describes its original event. Drop it when you no longer need it.
 
 ## 3.x phase two · standalone diagnostics
 

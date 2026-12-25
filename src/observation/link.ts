@@ -33,14 +33,19 @@ export function readLink(input: unknown): LinkV1 | undefined {
   try {
     if (!input || typeof input !== 'object' || Array.isArray(input)) return;
     const field = (key: string): unknown => Object.getOwnPropertyDescriptor(input, key)?.value;
-    const out: Record<string, unknown> = { version: 1 };
+    const out: Record<string, unknown> = Object.create(null);
+    out.version = 1;
     if (field('version') !== 1) return;
-    for (const key of ['scope', 'runtimeId', 'sessionId', 'policyVersion', 'viewId',
-      'actionId', 'resourceId', 'observedViewId']) {
+    for (const key of ['scope', 'runtimeId', 'sessionId', 'policyVersion']) {
       const value = field(key);
-      if (!Object.prototype.hasOwnProperty.call(input, key) && ['viewId', 'actionId', 'resourceId', 'observedViewId'].includes(key)) continue;
       if (!validId(value)) return;
       out[key] = value;
+    }
+    for (const key of ['viewId', 'actionId', 'resourceId', 'observedViewId']) {
+      const prop = Object.getOwnPropertyDescriptor(input, key);
+      if (!prop) continue;
+      if (!validId(prop.value)) return;
+      out[key] = prop.value;
     }
     for (const key of ['identityEpoch', 'clockEpoch', 'occurredAtMs', 'elapsedMs']) {
       const value = field(key);

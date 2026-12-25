@@ -130,7 +130,8 @@ export function createFeedbackIndex(source: { snapshot(): unknown }, access: Fee
       const now = current(false, explicit ? () => { completion = readLink(origin); } : undefined);
       if (!now) return false;
       const link = explicit ? completion : now;
-      if (!link?.viewId || !matches(now, link) || link.clockEpoch > now.clockEpoch ||
+      if (!link || !Object.prototype.hasOwnProperty.call(link, 'viewId') ||
+          !matches(now, link) || link.clockEpoch > now.clockEpoch ||
           (link.clockEpoch === now.clockEpoch && link.elapsedMs > now.elapsedMs) ||
           closed || points.has(id) || points.size >= 128) return false;
       points.set(id, { id, link, ...(recordingId ? { recordingId } : {}) });

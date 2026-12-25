@@ -89,3 +89,18 @@ tick = 110;
 assert.equal(pendingRead.completion(), undefined);
 assert.notEqual(timed.startView('detail').link.sessionId, previousView.link.sessionId);
 timed.destroy();
+
+// Ending an action retires the handle. In-flight requests live until the session pauses.
+// 动作结束后不能再挂新请求。已发出的请求可以继续，暂停后旧句柄失效。
+const demo = new ObservationSession({ scope: 'demo', identityEpoch: 1,
+  grant: { mode: 'send', policyVersion: 'p1' } });
+const action = demo.startAction('open');
+const pending = action.request();
+action.end('success');
+assert.equal(action.request(), undefined);
+assert.equal(pending.active(), true);
+demo.pause();
+demo.resume();
+assert.equal(pending.completion(), undefined);
+assert.equal(demo.startResource().active(), true);
+demo.destroy();

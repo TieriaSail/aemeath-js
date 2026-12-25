@@ -84,6 +84,48 @@ class Clock {
   }
 }
 
+// Kept handles must retain only the link after retirement. Construct them
+// outside the session so their closures cannot capture its clock or options.
+function spanHandle(link: LinkV1, callbacks: Omit<Span, 'link'> | undefined) {
+  const retire = () => { callbacks = undefined; };
+  const span: Span = Object.freeze({
+    link,
+    end: (outcome?: Outcome) => {
+      const current = callbacks;
+      retire();
+      return current?.end(outcome);
+    },
+    request: () => callbacks?.request(),
+  });
+  return { span, retire };
+}
+
+type Generation = {
+  resources: {
+    active(): boolean;
+    allowsBody(): boolean;
+    observe(stats?: ViewStats): string | undefined;
+  } | undefined;
+};
+
+// There may be many in-flight resources. Revoke all of them through a single
+// generation without keeping a collection of every request in the session.
+function resourceHandle(token: Generation, link: LinkV1, stats?: ViewStats): ResourceObservation {
+  let completed: LinkV1 | undefined;
+  const active = () => token.resources?.active() === true;
+  return Object.freeze({
+    link, active,
+    allowsBody: () => active() && token.resources?.allowsBody() === true,
+    completion: () => {
+      if (!active() || !token.resources) return;
+      if (completed) return completed;
+      const observedViewId = token.resources.observe(stats);
+      completed = observedViewId ? Object.freeze({ ...link, observedViewId }) : link;
+      return completed;
+    },
+  });
+}
+
 /** One per runtime. No timers, storage, upload or implicit global action. */
 export class ObservationSession {
   private readonly clock: Clock;
@@ -97,14 +139,14 @@ export class ObservationSession {
   private readonly makeId: () => string;
   private readonly draw: () => number;
   private epoch: number;
-  private generation = 0;
+  private generation: Generation = { resources: undefined };
   private grant?: Readonly<Grant>;
   private runtime?: string;
   private session?: string;
   private selected = false;
   private destroyed = false;
   private view?: Span;
-  private readonly open = new Set<Span>();
+  private readonly open = new Map<Span, () => void>();
   private dropped = 0;
   private readonly budget: Budget;
   private readonly automatic: Set<string>;
@@ -126,11 +168,13 @@ export class ObservationSession {
   }
 
   private invalidateHandles(): void {
-    this.generation++;
+    this.generation.resources = undefined;
+    this.generation = { resources: undefined };
     this.sources = new WeakMap();
     this.view = undefined;
     this.stats = undefined;
     this.previousView = undefined;
+    for (const retire of this.open.values()) retire();
     this.open.clear();
   }
 
@@ -235,25 +279,18 @@ export class ObservationSession {
       const previousTick = this.clock.tick;
       const now = this.clock.sample(() => token === this.generation);
       if (token !== this.generation) return;
-      if (!now) {
-        if (this.idle !== undefined) {
-          this.invalidateHandles();
-          this.session = undefined;
-          this.selected = false;
-          this.lastActivity = undefined;
-        }
-        return;
-      }
       const tick = this.clock.tick;
       const last = this.lastActivity;
-      // The monotonic source can stop while the OS is asleep.
-      if (this.idle !== undefined && last && (tick < previousTick || tick < last.tick ||
-          tick - last.tick >= this.idle || now.occurredAtMs - last.wall >= this.idle)) {
+      // Unreadable clocks, backwards ticks and timeout all close the same
+      // sampling window. The monotonic source can stop during sleep.
+      if (this.idle !== undefined && (!now || (last && (tick < previousTick || tick < last.tick ||
+          tick - last.tick >= this.idle || now.occurredAtMs - last.wall >= this.idle)))) {
         this.invalidateHandles();
         this.session = undefined;
         this.selected = false;
         this.lastActivity = undefined;
       }
+      if (!now) return;
       if (activity && !this.session && !this.authorize(this.grant)) return;
       if (!this.session || !this.runtime || !this.grant) return;
       if (this.idle !== undefined && (activity || !last)) {
@@ -337,8 +374,7 @@ export class ObservationSession {
     const stats = this.stats;
     if (stats && kind === 'action') stats.actions++;
     if (stats && kind === 'duration') stats.durations++;
-    const span: Span = Object.freeze({
-      link,
+    const { span, retire } = spanHandle(link, {
       end: (outcome: Outcome = 'unknown'): Measurement | undefined => {
         if (!this.open.delete(span)) return;
         if (this.view === span) {
@@ -359,11 +395,11 @@ export class ObservationSession {
         if (kind === 'view') this.previousView = result;
         return result;
       },
-      request: () => this.open.has(span) ? this.resource(span) : undefined,
+      request: (): ResourceObservation | undefined => this.resource(span),
     });
     if (kind === 'view') this.view = span;
     if (source) this.sources.set(source, { name, span });
-    this.open.add(span);
+    this.open.set(span, retire);
     return span;
   }
 
@@ -381,20 +417,15 @@ export class ObservationSession {
     if (!this.reserve('resources', link, 160) || token !== this.generation) return;
     const stats = this.stats;
     if (stats) stats.resources++;
-    let completed: LinkV1 | undefined;
-    const active = () => token === this.generation && (this.idle === undefined || !!this.stamp(false));
-    return Object.freeze({
-      link, active,
-      allowsBody: () => active() && this.grant?.bodies === true,
-      completion: () => {
-        if (!active()) return;
-        if (completed) return completed;
-        if (stats && stats === this.stats) stats.completed++;
-        const observedViewId = this.view?.link.viewId;
-        completed = observedViewId ? Object.freeze({ ...link, observedViewId }) : link;
-        return completed;
+    token.resources ??= {
+      active: () => this.idle === undefined || !!this.stamp(false),
+      allowsBody: () => this.grant?.bodies === true,
+      observe: original => {
+        if (original && original === this.stats) original.completed++;
+        return this.view?.link.viewId;
       },
-    });
+    };
+    return resourceHandle(token, link, stats);
   }
 }
 
