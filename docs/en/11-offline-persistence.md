@@ -437,6 +437,12 @@ The plugin also emits `cross-tab-delivery:status`, `cross-tab-delivery:leader-ch
 
 ---
 
+### Batches and cleanup with custom storage
+
+When using `aemeath-js/plugins/offline/OfflineStore` directly, repeated `logId` values in one batch produce a single index entry. The last record supplies both the body and metadata. KV reads collapse existing duplicate entries in memory. The next successful index update persists the result. Assign different IDs to distinct logs.
+
+A failed clear rejects even when a custom adapter throws `undefined`. Use `try/catch` to determine whether the operation completed. When a read throws and a second read returns no value, the store preserves the original failure to avoid overwriting an uncertain queue.
+
 ## 🚧 Known limitations
 
 **With CrossTabDeliveryPlugin explicitly installed, 2.6 coordinates IndexedDB replay across tabs,

@@ -11,9 +11,10 @@
  */
 
 import { openIndexedDatabase, closeIndexedDatabase } from '../../utils/indexedDbOpen';
-import type { LogEntry } from '../../types';
 import type { PlatformAdapter } from '../../platform/types';
-import { getSdkSplitId } from '../../utils/splitIdentity';
+import {
+  toMeta as baseMeta, type OfflineRecordMeta as BaseMeta, type OfflineRecord as BaseRecord,
+} from './OfflineRecord';
 import {
   IDB_COORDINATION_STORE_NAME,
   IDB_NAMESPACE_STORE_NAME,
@@ -21,8 +22,8 @@ import {
   IDB_SPLIT_PROGRESS_STORE_NAME,
   deleteIndexedDbStoreContext,
   isOfflineRecord,
-  isOfflineRecordMeta,
   normalizeOfflineRecord,
+  requestBatch,
   requestToPromise,
   setIndexedDbStoreContext,
 } from './OfflineStoreInternals';
@@ -189,19 +190,9 @@ export interface OfflineCoordinationStore {
   clearSplitProgress(namespace: string, splitId: string): Promise<void>;
 }
 
-export interface OfflineRecordMeta {
-  /** 省略仅用于读取 2.5 遗留记录；新写入统一规范化为 v2。 */
+export interface OfflineRecordMeta extends BaseMeta {
+  /** Legacy rows omit the version and coordination fields. */
   schemaVersion?: 2;
-  logId: string;
-  /** 写入持久层的时刻（TTL 基准） */
-  storedAt: number;
-  /** 日志被捕获的时刻（= LogEntry.timestamp） */
-  capturedAt: number;
-  priority: number;
-  /** 序列化后的字节数（用于总量控制） */
-  bytes: number;
-  /** 已经补传失败的次数 */
-  replayAttempts: number;
   /** 每次真实网络调用前递增，跨页面恢复后延续。 */
   deliveryAttempt?: number;
   /** 2.6 持久恢复状态。 */
@@ -212,25 +203,9 @@ export interface OfflineRecordMeta {
   leaseToken?: string;
   leaseUntil?: number;
   leaderEpoch?: number;
-  /** `null` 表示已确认不是分片；`undefined` 仅用于兼容旧 KV 索引。 */
-  splitId?: string | null;
-  /** 服务端/冷却策略要求的最早再次尝试时间 */
-  notBefore?: number;
-  /** 服务端 Retry-After 的不可绕过期限（与 SDK 本地调度期限分离）。 */
-  serverNotBefore?: number;
-  /** parked 的跨生命周期退避次数 */
-  parkCount?: number;
-  /** 最近一次可重试失败的分类 */
-  lastRetryReason?: string;
-  /** 已进入终态但物理删除失败；hydrate 时只能继续删除，绝不能重放 */
-  terminal?: true;
 }
 
-export interface OfflineRecord extends OfflineRecordMeta {
-  /** Bounded logical receipt IDs. Never include the selector or its key. */
-  sharedIds?: string[];
-  log: LogEntry;
-}
+export interface OfflineRecord extends BaseRecord, OfflineRecordMeta {}
 
 export interface OfflineStore {
   readonly backend: OfflineBackend;
@@ -333,6 +308,26 @@ export function mergePendingRecord(
   });
 }
 
+// Migration and live handoff use the same read/merge/write operation.
+// The caller owns the transaction, input checks and diagnostic messages.
+export async function mergePendingBatch(
+  store: IDBObjectStore, normalized: readonly OfflineRecord[],
+): Promise<OfflineRecord[]> {
+  const currentValues = await requestBatch(normalized, record => store.get(record.logId));
+  const merged = normalized.map((record, index) => {
+    const current = currentValues[index];
+    if (current === undefined) return record;
+    if (!isOfflineRecord(current, record.logId)) {
+      throw new Error(
+        `offline IndexedDB record is corrupted: ${record.logId}`,
+      );
+    }
+    return mergePendingRecord(current, record);
+  });
+  await requestBatch(merged, (record) => store.put(record));
+  return merged;
+}
+
 function sameLegacySnapshotRecord(
   current: unknown,
   snapshot: OfflineRecord,
@@ -347,15 +342,9 @@ function sameLegacySnapshotRecord(
 const IDB_DATABASE_VERSION = 2;
 
 function toMeta(record: OfflineRecord): OfflineRecordMeta {
-  const rawSplitId = getSdkSplitId(record.log);
   return {
+    ...baseMeta(record),
     schemaVersion: record.schemaVersion,
-    logId: record.logId,
-    storedAt: record.storedAt,
-    capturedAt: record.capturedAt,
-    priority: record.priority,
-    bytes: record.bytes,
-    replayAttempts: record.replayAttempts,
     deliveryAttempt: record.deliveryAttempt,
     state: record.state,
     nextEligibleAt: record.nextEligibleAt,
@@ -363,12 +352,6 @@ function toMeta(record: OfflineRecord): OfflineRecordMeta {
     leaseToken: record.leaseToken,
     leaseUntil: record.leaseUntil,
     leaderEpoch: record.leaderEpoch,
-    splitId: rawSplitId === undefined ? null : String(rawSplitId),
-    notBefore: record.notBefore,
-    serverNotBefore: record.serverNotBefore,
-    parkCount: record.parkCount,
-    lastRetryReason: record.lastRetryReason,
-    terminal: record.terminal,
   };
 }
 
@@ -385,312 +368,6 @@ function isStorageNamespaceBinding(
     binding.namespace.length > 0 &&
     (namespace === undefined || binding.namespace === namespace)
   );
-}
-
-// ==================== noop ====================
-
-export function createNoopStore(): OfflineStore {
-  return {
-    backend: 'noop',
-    async put() {
-      throw new Error('offline storage unavailable');
-    },
-    async get() {
-      return null;
-    },
-    async delete() {
-      /* nothing to delete */
-    },
-    async loadMeta() {
-      return [];
-    },
-    async clear() {
-      /* nothing to clear */
-    },
-    close() {
-      /* nothing to close */
-    },
-  };
-}
-
-// ==================== KV（localStorage / 小程序 storage）====================
-
-/**
- * 基于平台同步 KV 存储的实现
- *
- * 每条记录单独一个 key，另有一个索引 key 保存全部元数据 —— 这样写入一条日志
- * 不需要把整个队列读出来再写回去（那在几百条时会明显卡主线程）。
- */
-export function createKeyValueStore(
-  platform: PlatformAdapter,
-  keyPrefix: string,
-  namespace = keyPrefix,
-): OfflineStore {
-  if (typeof namespace !== 'string' || namespace.length === 0) {
-    throw new Error('offline storage namespace is required');
-  }
-  const indexKey = `${keyPrefix}:index`;
-  const namespaceKey = `${keyPrefix}:namespace-v2`;
-  const recordKey = (logId: string) => `${keyPrefix}:r:${logId}`;
-  const throwLastStorageError = (): void => {
-    const error = platform.storage.consumeLastError?.();
-    if (error !== undefined) throw error;
-  };
-
-  /** 首读为空时复读一次，区分一次性适配器故障与真实缺失。 */
-  const readValue = (key: string): string | null => {
-    let firstError: unknown;
-    try {
-      const value = platform.storage.getItem(key);
-      throwLastStorageError();
-      if (value !== null) return value;
-    } catch (error) {
-      firstError = error;
-    }
-    try {
-      const value = platform.storage.getItem(key);
-      throwLastStorageError();
-      if (value !== null) return value;
-      if (firstError !== undefined) throw firstError;
-      return null;
-    } catch (error) {
-      throw firstError ?? error;
-    }
-  };
-
-  const readIndex = (): OfflineRecordMeta[] => {
-    const raw = readValue(indexKey);
-    if (raw === null) return [];
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(raw);
-    } catch {
-      throw new Error('offline key-value index is corrupted');
-    }
-    if (!Array.isArray(parsed)) {
-      throw new Error(
-        'offline key-value index is corrupted: expected an array',
-      );
-    }
-    const metas: OfflineRecordMeta[] = [];
-    for (const value of parsed) {
-      if (isOfflineRecordMeta(value)) {
-        metas.push(value);
-        continue;
-      }
-      const logId =
-        value && typeof value === 'object'
-          ? (value as { logId?: unknown }).logId
-          : undefined;
-      if (typeof logId === 'string' && logId.length > 0) {
-        throw new Error(
-          'offline key-value index is corrupted: invalid metadata entry',
-        );
-      }
-    }
-    return metas;
-  };
-
-  const writeValue = (key: string, value: string): void => {
-    platform.storage.setItem(key, value);
-    throwLastStorageError();
-    if (readValue(key) !== value) {
-      throw new Error(`key-value storage write did not stick: ${key}`);
-    }
-  };
-
-  const removeValue = (key: string): void => {
-    platform.storage.removeItem(key);
-    throwLastStorageError();
-    if (readValue(key) !== null) {
-      throw new Error(`key-value storage remove did not stick: ${key}`);
-    }
-  };
-
-  const writeIndex = (metas: OfflineRecordMeta[]): void => {
-    writeValue(indexKey, JSON.stringify(metas));
-  };
-
-  // KV 没有事务；持久绑定至少阻止后续生命周期把共享 keyPrefix 当成自己的
-  // 队列。极窄的首次并发竞态仍属于 best-effort 后端的显式降级边界。
-  const existingBinding = readValue(namespaceKey);
-  if (existingBinding === null) {
-    writeValue(
-      namespaceKey,
-      JSON.stringify({
-        resource: 'offline-v2',
-        protocolVersion: 2,
-        namespace,
-      } satisfies StorageNamespaceBinding),
-    );
-  } else {
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(existingBinding);
-    } catch {
-      throw new Error('offline key-value namespace binding is corrupted');
-    }
-    if (!isStorageNamespaceBinding(parsed)) {
-      throw new Error('offline key-value namespace binding is corrupted');
-    }
-    if (parsed.namespace !== namespace) {
-      throw new Error(
-        `offline key-value resource is already bound to namespace "${parsed.namespace}"`,
-      );
-    }
-  }
-
-  return {
-    backend: 'localstorage',
-
-    async put(record) {
-      if (!isOfflineRecord(record)) {
-        const invalidId = (record as unknown as { logId?: unknown })?.logId;
-        throw new Error(
-          `offline key-value record is invalid: ${String(invalidId ?? '')}`,
-        );
-      }
-      const normalized = normalizeOfflineRecord(record);
-      const key = recordKey(normalized.logId);
-      // put 同时承担新建与 retry deadline/attempts 更新。更新失败时必须恢复旧正文，
-      // 不能把此前已经可靠落盘的副本当作“本次新写入”直接删掉。
-      const previous = readValue(key);
-      const previousMetas = readIndex();
-      const nextMetas = previousMetas.filter(
-        (m) => m.logId !== normalized.logId,
-      );
-      nextMetas.push(toMeta(normalized));
-      const serialized = JSON.stringify(normalized);
-      try {
-        writeValue(key, serialized);
-        writeIndex(nextMetas);
-      } catch (err) {
-        try {
-          if (previous === null) removeValue(key);
-          else writeValue(key, previous);
-        } catch {
-          /* ignore */
-        }
-        try {
-          if (previousMetas.length === 0) removeValue(indexKey);
-          else writeIndex(previousMetas);
-        } catch {
-          /* ignore */
-        }
-        throw err;
-      }
-    },
-
-    async putMany(records) {
-      if (records.length === 0) return;
-      const normalized = records.map((record) => {
-        if (!isOfflineRecord(record)) {
-          const invalidId = (record as unknown as { logId?: unknown })?.logId;
-          throw new Error(
-            `offline key-value record is invalid: ${String(invalidId ?? '')}`,
-          );
-        }
-        return normalizeOfflineRecord(record);
-      });
-      const ids = new Set(normalized.map((record) => record.logId));
-      if (ids.size !== normalized.length) {
-        throw new Error('offline key-value group contains duplicate logIds');
-      }
-      const previousMetas = readIndex();
-      const previousBodies = new Map<string, string | null>();
-      for (const record of normalized) {
-        previousBodies.set(record.logId, readValue(recordKey(record.logId)));
-      }
-      const nextMetas = previousMetas.filter((meta) => !ids.has(meta.logId));
-      nextMetas.push(...normalized.map(toMeta));
-      try {
-        for (const record of normalized) {
-          writeValue(recordKey(record.logId), JSON.stringify(record));
-        }
-        writeIndex(nextMetas);
-      } catch (error) {
-        for (const [logId, previous] of previousBodies) {
-          try {
-            if (previous === null) removeValue(recordKey(logId));
-            else writeValue(recordKey(logId), previous);
-          } catch {
-            /* best-effort backend rollback */
-          }
-        }
-        try {
-          if (previousMetas.length === 0) removeValue(indexKey);
-          else writeIndex(previousMetas);
-        } catch {
-          /* preserve the original failure */
-        }
-        throw error;
-      }
-    },
-
-    async get(logId) {
-      const raw = readValue(recordKey(logId));
-      if (raw === null) return null;
-      const parsed: unknown = JSON.parse(raw);
-      if (!isOfflineRecord(parsed, logId)) {
-        throw new Error(`offline record is corrupted: ${logId}`);
-      }
-      return normalizeOfflineRecord(parsed);
-    },
-
-    async delete(logId) {
-      const key = recordKey(logId);
-      const previous = readValue(key);
-      const previousMetas = readIndex();
-      const nextMetas = previousMetas.filter((m) => m.logId !== logId);
-      try {
-        removeValue(key);
-        if (nextMetas.length === 0) removeValue(indexKey);
-        else writeIndex(nextMetas);
-      } catch (error) {
-        try {
-          if (previous !== null) writeValue(key, previous);
-        } catch {
-          /* ignore */
-        }
-        try {
-          if (previousMetas.length === 0) removeValue(indexKey);
-          else writeIndex(previousMetas);
-        } catch {
-          /* ignore */
-        }
-        throw error;
-      }
-    },
-
-    async loadMeta() {
-      return readIndex();
-    },
-
-    async clear() {
-      const metas = readIndex();
-      const remaining: OfflineRecordMeta[] = [];
-      let firstError: unknown;
-      for (const meta of metas) {
-        try {
-          removeValue(recordKey(meta.logId));
-        } catch (error) {
-          remaining.push(meta);
-          firstError ??= error;
-        }
-      }
-      try {
-        if (remaining.length > 0) writeIndex(remaining);
-        else removeValue(indexKey);
-      } catch (error) {
-        firstError ??= error;
-      }
-      if (firstError !== undefined) throw firstError;
-    },
-
-    close() {
-      /* nothing to close */
-    },
-  };
 }
 
 // ==================== IndexedDB ====================
@@ -871,9 +548,7 @@ export async function createIndexedDbStore(
         return normalizeOfflineRecord(record);
       });
       await withRecordStore('readwrite', async (store) => {
-        await Promise.all(
-          normalized.map((record) => requestToPromise(store.put(record))),
-        );
+        await requestBatch(normalized, (record) => store.put(record));
       });
     },
 
@@ -892,26 +567,7 @@ export async function createIndexedDbStore(
       if (ids.size !== normalized.length) {
         throw new Error('legacy IndexedDB snapshot contains duplicate logIds');
       }
-      await withRecordStore('readwrite', async (store) => {
-        const currentValues = await Promise.all(
-          normalized.map((record) =>
-            requestToPromise<unknown>(store.get(record.logId)),
-          ),
-        );
-        const merged = normalized.map((record, index) => {
-          const current = currentValues[index];
-          if (current === undefined) return record;
-          if (!isOfflineRecord(current, record.logId)) {
-            throw new Error(
-              `offline IndexedDB record is corrupted: ${record.logId}`,
-            );
-          }
-          return mergePendingRecord(current, record);
-        });
-        await Promise.all(
-          merged.map((record) => requestToPromise(store.put(record))),
-        );
-      });
+      await withRecordStore('readwrite', (store) => mergePendingBatch(store, normalized));
     },
 
     get(logId) {
@@ -965,25 +621,14 @@ export async function createIndexedDbStore(
     },
 
     clear() {
-      return withStores(
-        [
-          IDB_RECORDS_STORE_NAME,
-          IDB_COORDINATION_STORE_NAME,
-          IDB_SPLIT_PROGRESS_STORE_NAME,
-        ],
-        'readwrite',
-        async (tx) => {
-          await Promise.all([
-            requestToPromise(tx.objectStore(IDB_RECORDS_STORE_NAME).clear()),
-            requestToPromise(
-              tx.objectStore(IDB_COORDINATION_STORE_NAME).clear(),
-            ),
-            requestToPromise(
-              tx.objectStore(IDB_SPLIT_PROGRESS_STORE_NAME).clear(),
-            ),
-          ]);
-        },
-      );
+      const names = [
+        IDB_RECORDS_STORE_NAME,
+        IDB_COORDINATION_STORE_NAME,
+        IDB_SPLIT_PROGRESS_STORE_NAME,
+      ];
+      return withStores(names, 'readwrite', async (tx) => {
+        await requestBatch(names, (name) => tx.objectStore(name).clear());
+      });
     },
 
     close() {
@@ -1079,17 +724,12 @@ async function openLegacySnapshot(dbName: string): Promise<LegacySnapshot | null
                 return;
               }
               const store = deleteTx.objectStore('records');
-              const reads = migratedRecords.map((record) =>
-                requestToPromise<unknown>(store.get(record.logId)),
-              );
-              void Promise.all(reads)
+              void requestBatch(migratedRecords, record => store.get(record.logId))
                 .then(async (currentValues) => {
-                  const deletions = migratedRecords.flatMap((record, index) =>
-                    sameLegacySnapshotRecord(currentValues[index], record)
-                      ? [requestToPromise(store.delete(record.logId))]
-                      : [],
+                  const migrated = migratedRecords.filter((record, index) =>
+                    sameLegacySnapshotRecord(currentValues[index], record),
                   );
-                  await Promise.all(deletions);
+                  await requestBatch(migrated, record => store.delete(record.logId));
                 })
                 .catch((error) => {
                   try {
@@ -1230,5 +870,5 @@ export async function createOfflineStore(
     keyPrefix,
     allowFallback,
     onFallback,
-  }) as unknown as OfflineStore;
+  });
 }

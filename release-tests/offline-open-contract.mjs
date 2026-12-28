@@ -1,7 +1,7 @@
 // Runs against unpacked modules with native IDB in isolated CI, fake-indexeddb
 // in the local prerequisite. No SDK source is copied or rebundled here.
 export async function runOfflineOpenContract({ loadModule = ref => import(ref), format = 'js' } = {}) {
-  const { createOfflineStore, createIndexedDbStore } = await loadModule(`/candidate/dist/plugins/offline/OfflineStore.${format}`);
+  const { createOfflineStore, createIndexedDbStore, createKeyValueStore } = await loadModule(`/candidate/dist/plugins/offline/OfflineStore.${format}`);
   const factory = globalThis.indexedDB;
   const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'indexedDB');
   const values = new Map();
@@ -122,6 +122,32 @@ export async function runOfflineOpenContract({ loadModule = ref => import(ref), 
         reopened.close();
         await remove(name);
       }
+    }
+    // Compare the same batch through the published KV and IDB entry points.
+    const key = 'batch-parity-' + format;
+    const kv = createKeyValueStore({ storage }, key);
+    const idb = await createIndexedDbStore(key);
+    try {
+      const rows = [1, 2].map(timestamp => ({
+        logId: 'repeat', storedAt: timestamp, capturedAt: timestamp, priority: 1, bytes: 10, replayAttempts: 0,
+        log: { logId: 'repeat', level: 'info', message: String(timestamp), timestamp },
+      }));
+      for (const store of [kv, idb]) {
+        await store.putMany(rows);
+        const meta = await store.loadMeta();
+        check(meta.length === 1 && meta[0].capturedAt === 2, 'duplicate or stale batch metadata');
+        check((await store.get('repeat'))?.log.message === '2', 'latest body missing');
+      }
+      const broken = createKeyValueStore({
+        storage: { ...storage, removeItem() { throw undefined; } },
+      }, key);
+      const failed = await broken.clear().then(() => false, reason => reason === undefined);
+      check(failed && (await kv.loadMeta()).length === 1, 'uncertain deletion was acknowledged');
+      await kv.clear();
+      check((await kv.loadMeta()).length === 0, 'KV retry did not clear the queue');
+    } finally {
+      idb.close();
+      await remove(key);
     }
     return { cases, format };
   } finally {

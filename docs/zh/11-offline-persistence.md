@@ -408,6 +408,12 @@ crossTab.getStatus();
 
 ---
 
+### 自定义存储的批量写入与清理
+
+直接使用 `aemeath-js/plugins/offline/OfflineStore` 时，同一批内重复的 `logId` 只对应一条索引，正文和元数据以最后一条为准。KV 读取旧重复索引时先在内存合并，下一次成功修改索引时再持久化。不同日志仍应分配不同的 ID。
+
+自定义适配器抛出异常时，即使抛出值是 `undefined`，清理失败也会拒绝 Promise。请用 `try/catch` 判断完成状态。若读取抛错后复读仍为空，存储层会保留原始失败，避免把未知状态当作空队列覆盖。
+
 ## 🚧 已知限制
 
 **显式安装 CrossTabDeliveryPlugin 后会在 IndexedDB 上协调补传，但仍是至少一次。** 正常多标签恢复由 leader lease

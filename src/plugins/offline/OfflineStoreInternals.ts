@@ -4,8 +4,7 @@
  * 本文件没有 package entry，不构成公共 API。
  */
 
-import type { LogEntry } from '../../types';
-import { getSdkSplitId } from '../../utils/splitIdentity';
+import { isOfflineRecord as isBaseRecord } from './OfflineRecord';
 import type {
   CoordinatorRecord,
   LeadershipRequest,
@@ -115,21 +114,12 @@ export function normalizeOfflineRecord(record: OfflineRecord): OfflineRecord {
     leaderEpoch: state === 'leased' ? record.leaderEpoch : undefined,
   };
 }
-export function isOfflineRecordMeta(value: unknown): value is OfflineRecordMeta {
-  if (value == null || typeof value !== 'object') return false;
-  const meta = value as Partial<OfflineRecordMeta>;
-  return typeof meta.logId === 'string'
-    && meta.logId.length > 0
-    && Number.isFinite(meta.storedAt)
-    && meta.storedAt! >= 0
-    && Number.isFinite(meta.capturedAt)
-    && meta.capturedAt! >= 0
-    && Number.isFinite(meta.priority)
-    && Number.isSafeInteger(meta.bytes)
-    && meta.bytes! >= 0
-    && Number.isSafeInteger(meta.replayAttempts)
-    && meta.replayAttempts! >= 0
-    && (meta.schemaVersion === undefined || meta.schemaVersion === 2)
+// Coordination fields are optional on legacy rows. The base reader also
+// validates split acknowledgements, log identity and retry metadata.
+export function isOfflineRecord(value: unknown, expectedLogId?: string): value is OfflineRecord {
+  if (!isBaseRecord(value, expectedLogId)) return false;
+  const meta = value as OfflineRecordMeta;
+  return (meta.schemaVersion === undefined || meta.schemaVersion === 2)
     && (meta.deliveryAttempt === undefined || validCounter(meta.deliveryAttempt))
     && (meta.state === undefined
       || meta.state === 'pending'
@@ -139,54 +129,7 @@ export function isOfflineRecordMeta(value: unknown): value is OfflineRecordMeta 
     && (meta.leaseOwner === undefined || typeof meta.leaseOwner === 'string')
     && (meta.leaseToken === undefined || typeof meta.leaseToken === 'string')
     && (meta.leaseUntil === undefined || validTimestamp(meta.leaseUntil))
-    && (meta.leaderEpoch === undefined || validCounter(meta.leaderEpoch))
-    && (meta.splitId === undefined || meta.splitId === null || typeof meta.splitId === 'string')
-    && (meta.notBefore === undefined || Number.isFinite(meta.notBefore))
-    && (meta.serverNotBefore === undefined || Number.isFinite(meta.serverNotBefore))
-    && (meta.parkCount === undefined
-      || (Number.isSafeInteger(meta.parkCount) && meta.parkCount >= 0))
-    && (meta.lastRetryReason === undefined || typeof meta.lastRetryReason === 'string')
-    && (meta.terminal === undefined || typeof meta.terminal === 'boolean');
-}
-
-export function isOfflineRecord(value: unknown, expectedLogId?: string): value is OfflineRecord {
-  if (value == null || typeof value !== 'object') return false;
-  const record = value as Partial<OfflineRecord>;
-  if (!isOfflineRecordMeta(record)) return false;
-  const recordWithLog = value as Partial<OfflineRecord>;
-  if (
-    (expectedLogId !== undefined && record.logId !== expectedLogId) ||
-    recordWithLog.log == null ||
-    typeof recordWithLog.log !== 'object'
-  ) {
-    return false;
-  }
-  const log = recordWithLog.log as Partial<LogEntry>;
-  const logSplitId = getSdkSplitId(log as LogEntry);
-  const rawBusinessSplitId = log.tags && typeof log.tags === 'object'
-    ? (log.tags as Record<string, unknown>)['splitId']
-    : undefined;
-  // 兼容旧版本把裸业务 splitId 冗余进 record.splitId 的副本；hydrate 会把它
-  // 规范化为 null。新写入只有真正带坐标的 SDK 分片才允许非空 splitId。
-  const legacyBareSplit = logSplitId === undefined
-    && rawBusinessSplitId !== undefined
-    && record.splitId === String(rawBusinessSplitId);
-  const splitIdentityMatches = logSplitId === undefined
-    ? record.splitId === undefined || record.splitId === null || legacyBareSplit
-    : record.splitId === undefined || record.splitId === logSplitId;
-  return log.logId === record.logId
-    && typeof log.message === 'string'
-    && (log.level === 'debug'
-      || log.level === 'info'
-      || log.level === 'track'
-      || log.level === 'warn'
-      || log.level === 'error')
-    && Number.isFinite(log.timestamp)
-    && log.timestamp! >= 0
-    && record.capturedAt === log.timestamp
-    && splitIdentityMatches
-    && (log.requestId === undefined || typeof log.requestId === 'string')
-    && (log.tags === undefined || (log.tags !== null && typeof log.tags === 'object'));
+    && (meta.leaderEpoch === undefined || validCounter(meta.leaderEpoch));
 }
 
 export function isCoordinatorRecord(value: unknown, namespace?: string): value is CoordinatorRecord {
@@ -227,6 +170,19 @@ export function requestToPromise<T>(request: IDBRequest<T>): Promise<T> {
     request.onsuccess = () => resolve(request.result);
     request.onerror = () => reject(request.error ?? new Error('IndexedDB request failed'));
   });
+}
+
+// Consume requests as they are issued. Building an array first can leave
+// earlier rejections unobserved when a later request throws synchronously.
+// Promise.all iterates immediately, while the IDB transaction is still active.
+export function requestBatch<T, V>(
+  items: readonly T[],
+  start: (item: T) => IDBRequest<V>,
+): Promise<V[]> {
+  function* requests() {
+    for (const item of items) yield requestToPromise(start(item));
+  }
+  return Promise.all(requests());
 }
 
 /**

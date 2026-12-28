@@ -7,7 +7,7 @@
 
 import { getSdkSplitId } from '../../utils/splitIdentity';
 import {
-  mergePendingRecord,
+  mergePendingBatch,
   type CoordinatorRecord,
   type LeasedOfflineRecord,
   type OfflineCoordinationStore,
@@ -30,6 +30,7 @@ import {
   leaseDeadline,
   normalizeOfflineRecord,
   ownsLease,
+  requestBatch,
   requestToPromise,
   splitProgressId,
   validCounter,
@@ -220,9 +221,7 @@ export function createOfflineCoordinationStore(store: OfflineStore): OfflineCoor
           let expiredLeaseRecoveries = 0;
           for (const group of request.candidateGroups) {
             if (claimed.length + group.length > limit) continue;
-            const values = await Promise.all(
-              group.map((logId) => requestToPromise<unknown>(recordsStore.get(logId))),
-            );
+            const values = await requestBatch(group, (logId) => recordsStore.get(logId));
             if (values.some((value) => value === undefined)) continue;
             const records: OfflineRecord[] = [];
             let claimable = true;
@@ -270,8 +269,7 @@ export function createOfflineCoordinationStore(store: OfflineStore): OfflineCoor
               leaseUntil,
               leaderEpoch: request.epoch,
             }));
-            const writes = leased.map((record) => requestToPromise(recordsStore.put(record)));
-            await Promise.all(writes);
+            await requestBatch(leased, (record) => recordsStore.put(record));
             claimed.push(...leased);
             expiredLeaseRecoveries += groupExpiredRecoveries;
           }
@@ -455,27 +453,7 @@ export function createOfflineCoordinationStore(store: OfflineStore): OfflineCoor
       } catch (error) {
         return Promise.reject(error);
       }
-      return withRecordStore('readwrite', async (store) => {
-        const currentValues = await Promise.all(
-          normalized.map((record) =>
-            requestToPromise<unknown>(store.get(record.logId)),
-          ),
-        );
-        const merged = normalized.map((record, index) => {
-          const current = currentValues[index];
-          if (current === undefined) return record;
-          if (!isOfflineRecord(current, record.logId)) {
-            throw new Error(
-              `offline IndexedDB record is corrupted: ${record.logId}`,
-            );
-          }
-          return mergePendingRecord(current, record);
-        });
-        await Promise.all(
-          merged.map((record) => requestToPromise(store.put(record))),
-        );
-        return merged;
-      });
+      return withRecordStore('readwrite', (store) => mergePendingBatch(store, normalized));
     },
 
     deleteUnleasedGroup(namespace, logIds, now) {
@@ -495,11 +473,7 @@ export function createOfflineCoordinationStore(store: OfflineStore): OfflineCoor
         async (tx) => {
           const recordsStore = tx.objectStore(IDB_RECORDS_STORE_NAME);
           const progressStore = tx.objectStore(IDB_SPLIT_PROGRESS_STORE_NAME);
-          const values = await Promise.all(
-            logIds.map((logId) =>
-              requestToPromise<unknown>(recordsStore.get(logId)),
-            ),
-          );
+          const values = await requestBatch(logIds, logId => recordsStore.get(logId));
           // 分组删除是全有或全无。候选快照过期时由调用方重新扫描事实源。
           if (values.some((value) => value === undefined)) return [];
           const current: OfflineRecord[] = [];
@@ -553,9 +527,7 @@ export function createOfflineCoordinationStore(store: OfflineStore): OfflineCoor
         async (tx) => {
           const recordsStore = tx.objectStore(IDB_RECORDS_STORE_NAME);
           const progressStore = tx.objectStore(IDB_SPLIT_PROGRESS_STORE_NAME);
-          const values = await Promise.all(
-            logIds.map((logId) => requestToPromise<unknown>(recordsStore.get(logId))),
-          );
+          const values = await requestBatch(logIds, (logId) => recordsStore.get(logId));
           if (values.some((value) => value === undefined)) return [];
           const records: OfflineRecord[] = [];
           for (let index = 0; index < values.length; index++) {

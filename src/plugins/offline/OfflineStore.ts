@@ -11,47 +11,14 @@
  */
 
 import { openIndexedDatabase } from '../../utils/indexedDbOpen';
-import type { ConfirmedPart } from './QueuePersistence';
-import type { LogEntry } from '../../types';
 import type { PlatformAdapter } from '../../platform/types';
-import { getSdkSplitId } from '../../utils/splitIdentity';
+import {
+  isOfflineRecord, isOfflineRecordMeta, toMeta, type OfflineRecord, type OfflineRecordMeta,
+} from './OfflineRecord';
+
+export type { OfflineRecord, OfflineRecordMeta } from './OfflineRecord';
 
 export type OfflineBackend = 'indexeddb' | 'localstorage' | 'noop';
-
-export interface OfflineRecordMeta {
-  logId: string;
-  /** 写入持久层的时刻（TTL 基准） */
-  storedAt: number;
-  /** 日志被捕获的时刻（= LogEntry.timestamp） */
-  capturedAt: number;
-  priority: number;
-  /** 序列化后的字节数（用于总量控制） */
-  bytes: number;
-  /** 已经补传失败的次数 */
-  replayAttempts: number;
-  /** `null` 表示已确认不是分片；`undefined` 仅用于兼容旧 KV 索引。 */
-  splitId?: string | null;
-  /** 服务端/冷却策略要求的最早再次尝试时间 */
-  notBefore?: number;
-  /** 服务端 Retry-After 的不可绕过期限（与 SDK 本地调度期限分离）。 */
-  serverNotBefore?: number;
-  /** parked 的跨生命周期退避次数 */
-  parkCount?: number;
-  /** 最近一次可重试失败的分类 */
-  lastRetryReason?: string;
-  /** 已进入终态但物理删除失败；hydrate 时只能继续删除，绝不能重放 */
-  terminal?: true;
-  /** Acknowledged coordinate retained only until all parts have completed. */
-  partDelivered?: true;
-}
-
-export interface OfflineRecord extends OfflineRecordMeta {
-  /** Bounded logical receipt IDs. Never include the selector or its key. */
-  sharedIds?: string[];
-  /** Cached progress from an earlier upload, stored once on a remaining member. */
-  confirmedParts?: readonly ConfirmedPart[];
-  log: LogEntry;
-}
 
 export interface OfflineStore {
   readonly backend: OfflineBackend;
@@ -66,89 +33,6 @@ export interface OfflineStore {
 }
 
 const IDB_STORE_NAME = 'records';
-
-function toMeta(record: OfflineRecord): OfflineRecordMeta {
-  const rawSplitId = getSdkSplitId(record.log);
-  return {
-    logId: record.logId,
-    storedAt: record.storedAt,
-    capturedAt: record.capturedAt,
-    priority: record.priority,
-    bytes: record.bytes,
-    replayAttempts: record.replayAttempts,
-    splitId: rawSplitId === undefined ? null : String(rawSplitId),
-    notBefore: record.notBefore,
-    serverNotBefore: record.serverNotBefore,
-    parkCount: record.parkCount,
-    lastRetryReason: record.lastRetryReason,
-    terminal: record.terminal,
-    partDelivered: record.partDelivered,
-  };
-}
-
-function isOfflineRecordMeta(value: unknown): value is OfflineRecordMeta {
-  if (value == null || typeof value !== 'object') return false;
-  const meta = value as Partial<OfflineRecordMeta>;
-  return typeof meta.logId === 'string'
-    && meta.logId.length > 0
-    && Number.isFinite(meta.storedAt)
-    && meta.storedAt! >= 0
-    && Number.isFinite(meta.capturedAt)
-    && meta.capturedAt! >= 0
-    && Number.isFinite(meta.priority)
-    && Number.isSafeInteger(meta.bytes)
-    && meta.bytes! >= 0
-    && Number.isSafeInteger(meta.replayAttempts)
-    && meta.replayAttempts! >= 0
-    && (meta.splitId === undefined || meta.splitId === null || typeof meta.splitId === 'string')
-    && (meta.notBefore === undefined || Number.isFinite(meta.notBefore))
-    && (meta.serverNotBefore === undefined || Number.isFinite(meta.serverNotBefore))
-    && (meta.parkCount === undefined
-      || (Number.isSafeInteger(meta.parkCount) && meta.parkCount >= 0))
-    && (meta.lastRetryReason === undefined || typeof meta.lastRetryReason === 'string')
-    && (meta.partDelivered === undefined || (meta.partDelivered === true && typeof meta.splitId === 'string'))
-    && (meta.terminal === undefined || typeof meta.terminal === 'boolean');
-}
-
-function isOfflineRecord(value: unknown, expectedLogId?: string): value is OfflineRecord {
-  if (value == null || typeof value !== 'object') return false;
-  const record = value as Partial<OfflineRecord>;
-  if (!isOfflineRecordMeta(record)) return false;
-  const recordWithLog = value as Partial<OfflineRecord>;
-  if (
-    (expectedLogId !== undefined && record.logId !== expectedLogId) ||
-    recordWithLog.log == null ||
-    typeof recordWithLog.log !== 'object'
-  ) {
-    return false;
-  }
-  const log = recordWithLog.log as Partial<LogEntry>;
-  const logSplitId = getSdkSplitId(log as LogEntry);
-  const rawBusinessSplitId = log.tags && typeof log.tags === 'object'
-    ? (log.tags as Record<string, unknown>)['splitId']
-    : undefined;
-  // 兼容旧版本把裸业务 splitId 冗余进 record.splitId 的副本；hydrate 会把它
-  // 规范化为 null。新写入只有真正带坐标的 SDK 分片才允许非空 splitId。
-  const legacyBareSplit = logSplitId === undefined
-    && rawBusinessSplitId !== undefined
-    && record.splitId === String(rawBusinessSplitId);
-  const splitIdentityMatches = logSplitId === undefined
-    ? record.splitId === undefined || record.splitId === null || legacyBareSplit
-    : record.splitId === undefined || record.splitId === logSplitId;
-  return log.logId === record.logId
-    && typeof log.message === 'string'
-    && (log.level === 'debug'
-      || log.level === 'info'
-      || log.level === 'track'
-      || log.level === 'warn'
-      || log.level === 'error')
-    && Number.isFinite(log.timestamp)
-    && log.timestamp! >= 0
-    && record.capturedAt === log.timestamp
-    && splitIdentityMatches
-    && (log.requestId === undefined || typeof log.requestId === 'string')
-    && (log.tags === undefined || (log.tags !== null && typeof log.tags === 'object'));
-}
 
 // ==================== noop ====================
 
@@ -197,23 +81,35 @@ export function createKeyValueStore(
 
   /** 首读为空时复读一次，区分一次性适配器故障与真实缺失。 */
   const readValue = (key: string): string | null => {
-    let firstError: unknown;
+    let firstFailure: { reason: unknown } | undefined;
     try {
       const value = platform.storage.getItem(key);
       throwLastStorageError();
       if (value !== null) return value;
-    } catch (error) {
-      firstError = error;
+    } catch (reason) {
+      // A host may throw any value, including undefined.
+      firstFailure = { reason };
     }
+    let retry: string | null;
     try {
-      const value = platform.storage.getItem(key);
+      retry = platform.storage.getItem(key);
       throwLastStorageError();
-      if (value !== null) return value;
-      if (firstError !== undefined) throw firstError;
-      return null;
     } catch (error) {
-      throw firstError ?? error;
+      throw firstFailure ? firstFailure.reason : error;
     }
+    if (retry === null && firstFailure) throw firstFailure.reason;
+    return retry;
+  };
+
+  // Like IDB, the last write owns the key. Older batches could leave
+  // duplicate index entries pointing at a single, newer body.
+  const latest = <T extends { logId: string }>(rows: readonly T[]): T[] => {
+    const unique = new Map<string, T>();
+    for (const row of rows) {
+      unique.delete(row.logId);
+      unique.set(row.logId, row);
+    }
+    return [...unique.values()];
   };
 
   const readIndex = (): OfflineRecordMeta[] => {
@@ -241,7 +137,7 @@ export function createKeyValueStore(
         throw new Error('offline key-value index is corrupted: invalid metadata entry');
       }
     }
-    return metas;
+    return latest(metas);
   };
 
   const writeValue = (key: string, value: string): void => {
@@ -267,18 +163,22 @@ export function createKeyValueStore(
   // Publish the index last so readers cannot discover half a new split.
   // KV has no transactions. On failure, restore any pre-existing bodies too.
   const putBatch = async (records: readonly OfflineRecord[]): Promise<void> => {
-    const entries = records.map(record => {
+    if (!records.length) return;
+    for (const record of records) {
       if (!isOfflineRecord(record)) {
         const invalidId = (record as unknown as { logId?: unknown })?.logId;
         throw new Error(`offline key-value record is invalid: ${String(invalidId ?? '')}`);
       }
+    }
+    const batch = latest(records);
+    const entries = batch.map(record => {
       const key = recordKey(record.logId);
       return { key, previous: readValue(key), serialized: JSON.stringify(record) };
     });
     const previousMetas = readIndex();
-    const ids = new Set(records.map(record => record.logId));
+    const ids = new Set(batch.map(record => record.logId));
     const next = previousMetas.filter(meta => !ids.has(meta.logId));
-    next.push(...records.map(toMeta));
+    next.push(...batch.map(toMeta));
     let attempted = 0;
     try {
       for (const entry of entries) {
@@ -352,22 +252,22 @@ export function createKeyValueStore(
     async clear() {
       const metas = readIndex();
       const remaining: OfflineRecordMeta[] = [];
-      let firstError: unknown;
+      let failure: { error: unknown } | undefined;
       for (const meta of metas) {
         try {
           removeValue(recordKey(meta.logId));
         } catch (error) {
           remaining.push(meta);
-          firstError ??= error;
+          failure ??= { error };
         }
       }
       try {
         if (remaining.length > 0) writeIndex(remaining);
         else removeValue(indexKey);
       } catch (error) {
-        firstError ??= error;
+        failure ??= { error };
       }
-      if (firstError !== undefined) throw firstError;
+      if (failure) throw failure.error;
     },
 
     close() {
