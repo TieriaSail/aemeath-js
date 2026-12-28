@@ -177,7 +177,7 @@ export interface OfflineCoordinationStore {
     ttl: number,
   ): Promise<OfflineRecord[]>;
   /** 真实成功是送达证明；不要求旧 lease token 仍然有效。 */
-  deleteDelivered(namespace: string, logId: string): Promise<boolean>;
+  deleteDelivered(namespace: string, logId: string, legacyProof?: OfflineRecord): Promise<boolean>;
   getSplitProgress(
     namespace: string,
     splitId: string,
@@ -252,7 +252,7 @@ function canonicalJson(value: unknown, ancestors = new Set<object>()): string {
   }
 }
 
-function sameLogIdentity(left: OfflineRecord, right: OfflineRecord): boolean {
+export function sameLogIdentity(left: OfflineRecord, right: OfflineRecord): boolean {
   return (
     left.logId === right.logId &&
     left.capturedAt === right.capturedAt &&
@@ -281,6 +281,7 @@ export function mergePendingRecord(
   return normalizeOfflineRecord({
     ...pending,
     ...current,
+    partDelivered: current.partDelivered || pending.partDelivered,
     storedAt: Math.min(current.storedAt, pending.storedAt),
     priority: Math.max(current.priority, pending.priority),
     bytes: Math.max(current.bytes, pending.bytes),

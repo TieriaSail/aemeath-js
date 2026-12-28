@@ -439,6 +439,10 @@ The plugin also emits `cross-tab-delivery:status`, `cross-tab-delivery:leader-ch
 
 ### Batches and cleanup with custom storage
 
+Suppose the first of two parts was acknowledged in IndexedDB before you enable cross-tab delivery. After validating the group, the SDK transfers the stored receipt into coordinated progress. Only the second part needs a queue slot, even if you reduced the queue to one slot. Keep the same `dbName`, `key` and default namespace during migration. Missing durable receipts can still cause retries with the same ID. Keep server-side processing idempotent.
+
+Custom synchronous storage should throw an explicit error on failure. The built-in browser and miniapp adapters turn `throw undefined` into an error available once via `consumeLastError()`, preserving the storage methods’ return behavior.
+
 When using `aemeath-js/plugins/offline/OfflineStore` directly, repeated `logId` values in one batch produce a single index entry. The last record supplies both the body and metadata. KV reads collapse existing duplicate entries in memory. The next successful index update persists the result. Assign different IDs to distinct logs.
 
 A failed clear rejects even when a custom adapter throws `undefined`. Use `try/catch` to determine whether the operation completed. When a read throws and a second read returns no value, the store preserves the original failure to avoid overwriting an uncertain queue.

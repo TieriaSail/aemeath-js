@@ -1,3 +1,4 @@
+import { storageFailure } from './storageFailure';
 import { runCapture } from '../utils/captureGuard';
 /**
  * Browser platform adapter
@@ -56,7 +57,7 @@ export function createBrowserAdapter(): PlatformAdapter {
         try {
           return localStorage.getItem(key);
         } catch (error) {
-          lastStorageError = error;
+          lastStorageError = storageFailure(error);
           return null;
         }
       },
@@ -65,7 +66,7 @@ export function createBrowserAdapter(): PlatformAdapter {
         try {
           localStorage.setItem(key, value);
         } catch (error) {
-          lastStorageError = error;
+          lastStorageError = storageFailure(error);
           // storage full or blocked
         }
       },
@@ -74,7 +75,7 @@ export function createBrowserAdapter(): PlatformAdapter {
         try {
           localStorage.removeItem(key);
         } catch (error) {
-          lastStorageError = error;
+          lastStorageError = storageFailure(error);
           // blocked
         }
       },

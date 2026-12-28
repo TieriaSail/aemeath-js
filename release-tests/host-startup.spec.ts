@@ -234,5 +234,49 @@ test('packed observation preserves native calls and offline ownership across tab
   expect(restored.sent).toHaveLength(1);
   expect(restored.sent[0]).toMatchObject({ logId: original.logId,
     context: { link: { sessionId: original.link.sessionId, viewId: original.link.viewId, identityEpoch: 1 } } });
+  // The first coordinated start must consume a persisted single-page ACK
+  // before applying the smaller queue's capacity to the remaining parts.
+  const handoff = await context.newPage();
+  await open(handoff);
+  const recovered = await handoff.evaluate(async () => {
+    const load = (path: string) => import('/candidate/dist/' + path + '.js');
+    const { createIndexedDbStore } = await load('plugins/offline/OfflineStore');
+    const { AemeathLogger } = await load('core/Logger');
+    const { OfflinePersistencePlugin } = await load('plugins/OfflinePersistencePlugin');
+    const { UploadPlugin } = await load('plugins/UploadPlugin');
+    const { CrossTabDeliveryPlugin } = await load('plugins/CrossTabDeliveryPlugin');
+    const name = 'split-handoff';
+    const store = await createIndexedDbStore(name);
+    const now = Date.now();
+    try {
+      await store.putMany([1, 2].map(i => ({
+        logId: 'part-' + i, capturedAt: now, storedAt: now, priority: 1, replayAttempts: 0,
+        bytes: 100, splitId: 'example', partDelivered: i === 1 ? true : undefined,
+        log: { logId: 'part-' + i, timestamp: now, message: 'test', level: 'info',
+          tags: { splitId: 'example', splitIndex: i, splitTotal: 2 } },
+      })));
+    } finally { store.close(); }
+    const logger = new AemeathLogger({ enableConsole: false });
+    const cross = new CrossTabDeliveryPlugin();
+    const offline = new OfflinePersistencePlugin({ dbName: name, key: name, storage: 'indexeddb' });
+    const ids: string[] = [];
+    try {
+      logger.use(cross);
+      logger.use(offline);
+      logger.use(new UploadPlugin({ cache: { enabled: false }, saveOnUnload: false,
+        queue: { maxSize: 1, concurrency: 1, deduplicationDelay: 10 },
+        onUpload: async (log: { logId: string }) => {
+          ids.push(log.logId);
+          return { success: true };
+        },
+      }));
+      await offline.whenReady();
+      const limit = Date.now() + 8000;
+      while ((!ids.length || offline.getStatus().bytes) && Date.now() < limit)
+        await new Promise(resolve => setTimeout(resolve, 20));
+      return { ids, state: cross.getStatus().state, bytes: offline.getStatus().bytes };
+    } finally { logger.destroy(); }
+  });
+  expect(recovered).toEqual({ ids: ['part-2'], state: 'active', bytes: 0 });
   expect(errors).toEqual([]);
 });

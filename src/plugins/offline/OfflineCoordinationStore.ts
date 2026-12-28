@@ -8,6 +8,7 @@
 import { getSdkSplitId } from '../../utils/splitIdentity';
 import {
   mergePendingBatch,
+  sameLogIdentity,
   type CoordinatorRecord,
   type LeasedOfflineRecord,
   type OfflineCoordinationStore,
@@ -563,7 +564,7 @@ export function createOfflineCoordinationStore(store: OfflineStore): OfflineCoor
       );
     },
 
-    deleteDelivered(namespace, logId) {
+    deleteDelivered(namespace, logId, legacyProof) {
       if (
         typeof namespace !== 'string' || namespace.length === 0
         || typeof logId !== 'string' || logId.length === 0
@@ -581,6 +582,11 @@ export function createOfflineCoordinationStore(store: OfflineStore): OfflineCoor
           throw new Error(`offline IndexedDB record is corrupted: ${logId}`);
         }
         const splitId = getSdkSplitId(value.log);
+        // A scan can race a clear, a replacement or a live owner. Re-read the
+        // actual proof under the same transaction that will update progress.
+        if (legacyProof && (legacyProof.partDelivered !== true || value.partDelivered !== true ||
+            splitId === undefined || !sameLogIdentity(value, legacyProof) ||
+            (value.state === 'leased' && (value.leaseUntil ?? 0) > Date.now()))) return false;
         if (splitId !== undefined) {
           const splitIndex = Number(value.log.tags?.splitIndex);
           const splitTotal = Number(value.log.tags?.splitTotal);

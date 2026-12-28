@@ -3234,7 +3234,8 @@ export class OfflinePersistencePlugin implements AemeathPlugin {
     let batchRoom = this.options.replayBatchSize;
     let earliestWake = Number.POSITIVE_INFINITY;
     const candidates: string[][] = [];
-    for (const [key, group] of grouped) {
+    for (const [key, storedGroup] of grouped) {
+      let group = storedGroup;
       if (!current()) return [];
       const expired = group.every(
         (meta) =>
@@ -3351,6 +3352,33 @@ export class OfflinePersistencePlugin implements AemeathPlugin {
             }
             continue;
           }
+        }
+
+        // Single-page recovery retains acknowledged bodies as evidence. Only
+        // after proving a full group (or a proven remainder) may we transfer
+        // those receipts into coordinated progress, before queue admission.
+        const confirmed = records.filter(record => record.partDelivered);
+        if (confirmed.length) {
+          const owner = group.find(meta => meta.state === 'leased' && (meta.leaseUntil ?? 0) > now);
+          if (owner) {
+            earliestWake = Math.min(earliestWake, owner.leaseUntil!);
+            continue;
+          }
+          const transferred = new Set<string>();
+          for (const record of confirmed) {
+            if (!current()) return [];
+            const moved = await coordination.deleteDelivered(this.options.namespace, record.logId, record);
+            if (!current()) return [];
+            if (!moved) {
+              this.armOverflowReplayWake();
+              break;
+            }
+            this.removeFromIndex(record.logId);
+            transferred.add(record.logId);
+          }
+          if (transferred.size !== confirmed.length) continue;
+          group = group.filter(meta => !transferred.has(meta.logId));
+          if (!group.length) continue;
         }
       }
       let blocked = false;

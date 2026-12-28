@@ -1,3 +1,4 @@
+import { storageFailure } from './storageFailure';
 import { runCapture } from '../utils/captureGuard';
 /**
  * MiniApp platform adapter factory
@@ -129,7 +130,7 @@ export function createMiniAppAdapter(
           // Empty string is treated as "no data" for consistency across vendors
           return val != null && val !== '' ? String(val) : null;
         } catch (error) {
-          lastStorageError = error;
+          lastStorageError = storageFailure(error);
           return null;
         }
       },
@@ -138,7 +139,7 @@ export function createMiniAppAdapter(
         try {
           api.setStorageSync(key, value);
         } catch (error) {
-          lastStorageError = error;
+          lastStorageError = storageFailure(error);
           // storage full or unavailable
         }
       },
@@ -147,7 +148,7 @@ export function createMiniAppAdapter(
         try {
           api.removeStorageSync(key);
         } catch (error) {
-          lastStorageError = error;
+          lastStorageError = storageFailure(error);
           // unavailable
         }
       },
