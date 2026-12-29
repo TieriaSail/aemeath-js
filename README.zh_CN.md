@@ -676,6 +676,8 @@ d.stop(); // 撤权、切换身份或卸载
 
 微信开发者工具使用独立的 `diagnostics.js`，保留原有小程序入口。页面初始化时将同一配置、`wx`、页面实例和该实例的数字 pageId 传给 `require('aemeath-js/diagnostics').startMiniDiagnostics(options, wx, page, pageId)`。已有更新监听者在回调中调用 `d.update(page, result)`，卸载时 `d.stop()`。详见仓库 `examples/miniapp-timing.md`。
 
+单独使用小程序适配器和诊断入口时，TypeScript 项目可只使用 ES2020 标准库，无需添加 DOM 声明。浏览器适配器仍保留原生 Event 类型。
+
 - `mode: 'off'` 不安装监听器。`local` 只在内存记录。`send` 需要显式提供 `post(batch)`，仅 `await d.send()` 发出一次诊断，返回值以逐项持久回执为准。并发调用不重复发送，重试时取响应（含 503）和匹配项中较长的有效 `retryAfterMs`。提前调用 `send()` 返回 `queued`，不会再次发请求。计时起点不可用或时钟退到起点之前时，从下一次有效读数开始重新等待完整时长。页面卸载时调用 `stop()` 释放页面引用，等待中的本地调用会返回 `forbidden`，已发出的请求无法撤回。参见 `examples/diagnostics.mjs`。`performance` 和 `allowExport` 分别授权。`sampleRate` 范围为 0 至 1。
 - Web 诊断在切页或从 BFCache 恢复时开启新访问。时钟不可用、回退或视图数达到上限时，暂停记录指标，直到下一次成功切页或恢复。单条记录读取失败只跳过该条。处理一批记录时发生切页，会丢弃该批剩余记录。
 - `diagnosticState(handle)` 可区分未加载 `not-loaded`、配置错误 `invalid`、关闭 `off`、撤权 `forbidden`、未采样 `not-sampled`、本地 `local`、待发送 `ready`、待确认 `queued`、已收件但索引未知 `unindexed` 和拒绝 `rejected`。`capabilities()` 报告观察能力。`exportJSON()` 返回独立 JSON 字符串，未授权时返回 `undefined`。

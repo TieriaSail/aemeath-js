@@ -34,12 +34,16 @@ export interface EarlyError {
   };
 }
 
+// Retain the host event type in a browser without requiring DOM declarations
+// from a mini program that only uses the platform adapter or diagnostics.
+type HostEvent = typeof globalThis extends { Event: { prototype: infer E } } ? E : object;
+
 /**
  * Handler called when a global error is captured.
  * The adapter preserves the host window.onerror return value independently.
  */
 export interface GlobalErrorInfo {
-  message: string | Event;
+  message: string | HostEvent;
   source?: string;
   lineno?: number;
   colno?: number;
@@ -97,7 +101,7 @@ export interface PlatformAdapter {
     onUnhandledRejection(
       handler: (info: UnhandledRejectionInfo) => void,
     ): () => void;
-    onResourceError?(handler: (event: Event) => void): () => void;
+    onResourceError?(handler: (event: HostEvent) => void): () => void;
   };
 
   /** Early error capture (EarlyErrorCapturePlugin) */

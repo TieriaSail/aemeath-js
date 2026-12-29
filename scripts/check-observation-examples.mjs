@@ -30,6 +30,34 @@ try {
   context.window.AemeathJs = runInNewContext(bundle + '\n;AemeathJs', context);
   runInNewContext(readFileSync('examples/diagnostics.html', 'utf8').split('<script>')[1].split('</script>')[0], context);
   assert.equal(JSON.parse(report.textContent).state, 'local');
+  // Mini program declaration consumers may have no DOM or ambient Node types.
+  const mini = `
+    import { startMiniDiagnostics } from 'aemeath-js/diagnostics';
+    import { createMiniAppAdapter } from 'aemeath-js/platform/miniapp';
+    void createMiniAppAdapter;
+    const session = startMiniDiagnostics({ mode: 'off' }, { getPerformance: () => ({}) }, {}, 1);
+    session.stop();
+  `;
+  const web = `
+    import type { GlobalErrorInfo, PlatformAdapter } from 'aemeath-js/platform';
+    type Equal<A,B> = (<T>() => T extends A ? 1 : 2) extends (<T>() => T extends B ? 1 : 2) ? true : false;
+    type Assert<T extends true> = T;
+    type Resource = NonNullable<PlatformAdapter['errorCapture']['onResourceError']>;
+    type ResourceEvent = Parameters<Parameters<Resource>[0]>[0];
+    type ResourceContract = Assert<Equal<ResourceEvent,Event>>;
+    type MessageContract = Assert<Equal<GlobalErrorInfo['message'],string | Event>>;
+  `;
+  for (const [name, source, lib] of [['mini', mini, ['ES2020']], ['browser', web, ['ES2020', 'DOM']]]) {
+    const files = ['mts', 'cts'].map(ext => name + '.' + ext);
+    for (const file of files) writeFileSync(join(cwd, file), source);
+    const config = name + '.json';
+    writeFileSync(join(cwd, config), JSON.stringify({ files, compilerOptions: {
+      strict: true, noEmit: true, module: 'NodeNext', target: 'ES2020', types: [], lib,
+    } }));
+    execFileSync(process.execPath, [resolve('node_modules/typescript/bin/tsc'), '-p', config],
+      { cwd, stdio: 'inherit' });
+    console.log('Packed declarations verified', name, lib);
+  }
   const sources = [];
   for (const suffix of ['', '.zh_CN']) {
     const doc = 'README' + suffix;
